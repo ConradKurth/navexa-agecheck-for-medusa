@@ -1,0 +1,62 @@
+# CI for the public plugin repo (GitHub-hosted runners: the repo is public, so no self-hosted ARC).
+# Typecheck, unit, plugin build, pack check, and the fixture-app integration suite against Postgres,
+# on Medusa 2.22.2 (pinned) and on the current `latest`.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        medusa: ["2.22.2", "latest"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Medusa ${{ matrix.medusa }}
+        if: matrix.medusa != '2.22.2'
+        run: |
+          npm install --no-save \
+            @medusajs/admin-sdk@${{ matrix.medusa }} @medusajs/cli@${{ matrix.medusa }} \
+            @medusajs/framework@${{ matrix.medusa }} @medusajs/medusa@${{ matrix.medusa }} \
+            @medusajs/test-utils@${{ matrix.medusa }} @medusajs/icons@${{ matrix.medusa }} \
+            @medusajs/js-sdk@${{ matrix.medusa }}
+      - run: npm run typecheck
+      - run: npm run test:unit
+      - run: npm run test:mock
+      - run: node --test scripts/check-pack.test.mjs
+      - run: npm run build
+      - name: Pack check
+        run: |
+          npm pack --json > pack.json
+          node scripts/check-pack.mjs pack.json navexa-agecheck-medusa-*.tgz
+      - run: npm run test:integration
