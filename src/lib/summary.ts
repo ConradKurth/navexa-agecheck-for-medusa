@@ -1,0 +1,70 @@
+// The admin's read of an order's AgeCheck state (port of Zavro summary.ts, shadow track removed):
+// ids, statuses, reasons and timestamps only; never the clearance or link key.
+import type { ResolvedOptions } from "./options"
+import { retryStateRefusal, type AgeCheckRetryRefusal } from "./release"
+import type { Requirement } from "./requirement"
+import { KEYS } from "./types"
+
+export type AgeCheckSummary = {
+  mode: ResolvedOptions["mode"]
+  /** Whether the plugin guards this order (exempt orders ship without AgeCheck). */
+  guarded: boolean
+  exempt_reason: string | null
+  status: string | null
+  reason: string | null
+  verification_id: string | null
+  bound_by: string | null
+  attached_at: string | null
+  cleared_at: string | null
+  replayed_at: string | null
+  hold_stale_at: string | null
+  sweep_expired_at: string | null
+  shipped_uncleared_at: string | null
+  denial: string | null
+  link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean }
+  retry: { allowed: boolean; refusal: AgeCheckRetryRefusal | null }
+}
+
+const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null)
+
+export function agecheckSummary(
+  order: { status?: string | null; metadata?: Record<string, unknown> | null },
+  requirement: Requirement,
+  options: Pick<ResolvedOptions, "mode">,
+  canResend: boolean
+): AgeCheckSummary | null {
+  const m = order.metadata ?? {}
+  const touched = Object.keys(m).some((k) => k.startsWith("agecheck_"))
+  if (!requirement.guarded && !touched) return null
+  const refusal = requirement.guarded ? retryStateRefusal(order) : "not_guarded"
+  return {
+    mode: options.mode,
+    guarded: requirement.guarded,
+    exempt_reason: requirement.guarded ? null : requirement.reason,
+    status: str(m[KEYS.status]) ?? (requirement.guarded ? "held" : null),
+    reason: str(m[KEYS.reason]),
+    verification_id: str(m[KEYS.verificationId]),
+    bound_by: str(m[KEYS.boundBy]),
+    attached_at: str(m[KEYS.attachedAt]),
+    cleared_at: str(m[KEYS.clearedAt]),
+    replayed_at: str(m[KEYS.replayedAt]),
+    hold_stale_at: str(m[KEYS.holdStaleAt]),
+    sweep_expired_at: str(m[KEYS.sweepExpiredAt]),
+    shipped_uncleared_at: str(m[KEYS.shippedUnclearedAt]),
+    denial: str(m[KEYS.denial]),
+    link: { state: str(m[KEYS.linkState]), expires_at: str(m[KEYS.linkExpiresAt]), sent_at: str(m[KEYS.linkSentAt]), can_resend: canResend },
+    retry: { allowed: refusal === null, refusal },
+  }
+}
+
+/**
+ * A staff-created order AgeCheck never checks because the merchant set staffOrders "exempt": the
+ * admin widget shows a warning on it, never a block.
+ */
+export function unverifiedStaffOrder(
+  order: { status?: string | null; metadata?: Record<string, unknown> | null; cart?: { id?: string | null } | null },
+  requirement: Requirement
+): boolean {
+  if (order.cart?.id || order.status === "canceled") return false
+  return !requirement.guarded && requirement.reason === "staff_order_exempt"
+}
