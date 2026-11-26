@@ -275,8 +275,10 @@ held order.
 The answer is `{"code": "agecheck_held", "status": "...", "message": "..."}`. The dashboard's
 Create fulfillment and Mark as shipped buttons use these routes. The generic
 `POST /admin/workflows-executions/:workflow_id/run` refuses the fulfilment, shipment and
-order-update workflows outright. A held order's shipping address (street, city, state, ZIP,
-country) cannot be changed; the name and phone can.
+order-update workflows outright. The shipping address (street, city, state, ZIP, country) of an
+order that carries `agecheck_status`, cleared ones included, cannot be changed, because AgeCheck
+clears an order for the address it verified. The name and phone can still be edited. The one
+exception is an order denied for `ship_to_mismatch`: restore the verified address, then retry.
 
 Code that fulfils orders in-process, outside these routes (another plugin, a 3PL integration
 calling `createOrderFulfillmentWorkflow` directly), must check first:

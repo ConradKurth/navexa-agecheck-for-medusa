@@ -10,3 +10,4 @@ coverage
 integration-tests/app/.medusa
 integration-tests/app/node_modules
 integration-tests/app/static
+integration-tests/node_modules

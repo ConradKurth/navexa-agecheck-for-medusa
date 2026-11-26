@@ -58,11 +58,13 @@
     "dev": "medusa plugin:develop",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.admin.json",
     "test": "npm run test:unit",
-    "test:unit": "TEST_TYPE=unit jest --selectProjects unit",
-    "test:integration": "TEST_TYPE=integration jest --selectProjects integration --runInBand --forceExit",
+    "test:unit": "TEST_TYPE=unit jest --selectProjects unit --forceExit",
+    "test:integration": "TEST_TYPE=integration NODE_OPTIONS=--experimental-vm-modules jest --selectProjects integration --runInBand --forceExit",
     "test:mock": "node --test tests/mock-agecheck/*.test.mjs",
-    "check-pack": "npm pack --dry-run --json --ignore-scripts > .pack.json && node scripts/check-pack.mjs .pack.json",
-    "prepublishOnly": "medusa plugin:build"
+    "check-pack": "npm pack --json > .pack.json && node scripts/check-pack.mjs .pack.json navexa-agecheck-medusa-$npm_package_version.tgz",
+    "prepublishOnly": "medusa plugin:build",
+    "ci:local": "npm run typecheck && npm run test:unit && npm run test:mock && node --test scripts/check-pack.test.mjs && npm run build && npm run check-pack && npm run test:integration",
+    "test:integration:built": "npm run build && npm run test:integration"
   },
   "peerDependencies": {
     "@medusajs/admin-sdk": "^2.22.0",
