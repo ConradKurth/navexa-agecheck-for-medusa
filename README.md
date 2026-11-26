@@ -361,29 +361,38 @@ for it, but only if that process itself runs with mode `"off"` at that moment:
 
 - a checkout: the validate hook (`agecheckValidateCompleteCart`) marks the cart it admits. It runs
   in the process that completes the cart on every path: the storefront route, a payment webhook,
-  a `medusa exec` script. The mark counts only for the order that completion creates.
+  a `medusa exec` script. The mark counts only for the order that completion creates: an order
+  created from that cart after the mark, within 10 minutes of it.
 - a draft order: `POST /admin/draft-orders/:id/convert-to-order` marks the order once it has
   answered 2xx.
 
 The mark records the mode, the process's boot id and the time. It lives in the plugin's own table
 (`navexa_agecheck_setting`, keys `placed_while_off:...`), which no route, no cart or order metadata
-and no import can write. A process running in another mode never writes a mark. At checkout it
-also deletes a mark left on the cart by an off process whose completion failed. The `order.placed`
-subscriber writes no mark: the worker that runs it is not always the process that placed the order.
+and no import can write. A process running in another mode never writes a mark. At checkout, before
+it decides, it records that it saw the cart (key `on_seen:cart:<id>`, written whether it refuses or
+admits the cart, and only by a process whose mode is not `"off"`). From then on no mark on that
+cart exempts an order: the plugin cannot tell which process placed it. The sweep deletes these rows
+after 30 days. The `order.placed` subscriber writes no mark: the worker that runs it is not always
+the process that placed the order.
 
 When the mode is back on, an order with no `agecheck_*` key and a valid mark is exempt (reason
 `placed_while_off`). It ships without AgeCheck, and the order panel warns that it was never
 age-verified. An order with an `agecheck_*` key stays guarded, mark or not.
 
-**An order without a mark stays held, as in 0.1.0.** This happens when the process crashed before
-writing the mark, the validate hook is not wired, or the order was created around every workflow
-(a script calling the order module, an import). Such an order is never stranded silently:
+**An order without a valid mark stays held, as in 0.1.0.** This happens when the process crashed
+before writing the mark, the validate hook is not wired, a process with checks on had seen the cart
+(see "During the restart" below), a draft was converted without the plugin's route (host code
+calling `convertDraftOrderWorkflow`), or the order was created around every workflow (a script
+calling the order module, an import). Such an order is never stranded silently:
 
 - the order panel shows "Untracked order: placed while checks may have been off; press Retry
   clearance". **Retry clearance** starts the check: the plugin binds a verification to the order
   and, if the shopper still has to verify, asks AgeCheck to email them a link.
 - the 15-minute release sweep emits one `agecheck.alert` with reason `untracked_order` per such
-  order, once it is 15 minutes old.
+  order, once it has not changed for 15 minutes. The sweep walks orders in the order they last
+  changed, so it also reaches an order that becomes untracked long after it was created: a draft
+  keeps its creation time when it is converted. It records each order it alerted
+  (`untracked_alerted:<order id>`), so an order that changes again is not alerted twice.
 
 To turn checks off and back on safely:
 
@@ -392,8 +401,17 @@ To turn checks off and back on safely:
 2. To turn checks back on, set the mode on every process again and restart them. Then watch for
    `untracked_order` alerts, and press **Retry clearance** on each order they name, or cancel it.
 
-A process that runs with mode `"off"` by mistake (a canary, a one-off script) marks only the orders
-it places itself. It never exempts an order that another process placed.
+**During the restart, processes run different modes.** Servers and workers never restart at the same
+instant, and a payment webhook completes the cart in the worker, not in the server that answered the
+storefront. Medusa's default locking provider is in memory, so it does not stop two processes from
+completing the same cart at once; only a shared provider (Redis or Postgres locking) does. Checks
+fail closed here: an order from a cart a process with checks on has seen is held even when an off
+process marked the cart, for example a cart a pre-payment server refused and an off worker then
+completed from the payment webhook. Such an order is alerted like any other untracked order.
+
+A process that runs with mode `"off"` by mistake (a canary, a one-off script, a worker that kept
+its old setting) marks only the orders it places itself. It never exempts an order that another
+process placed, nor one from a cart a process with checks on has seen.
 
 ## Admin
 

@@ -5,17 +5,32 @@ jest.mock("@medusajs/medusa/core-flows", () => ({
 
 import { EventEmitter } from "events"
 import { adminDraftOrderGuard, adminOrderUpdateGuard, draftConvertOffMark, fulfilmentGuard, storeCartGuard } from "../guards"
-import { alertUntrackedOrders, UNTRACKED_BATCH, UNTRACKED_CURSOR_SETTING, UNTRACKED_GRACE_MINUTES, UNTRACKED_ORDERS_SQL, UNTRACKED_PAGES } from "../jobs"
+import {
+  alertUntrackedOrders,
+  CART_CHECK_TTL_DAYS,
+  EXPIRED_ORDERS_SQL,
+  HELD_ORDERS_SQL,
+  ON_SEEN_TTL_DAYS,
+  sweepHeldOrders,
+  UNTRACKED_BATCH,
+  UNTRACKED_CURSOR_SETTING,
+  UNTRACKED_GRACE_MINUTES,
+  UNTRACKED_ORDERS_SQL,
+  UNTRACKED_PAGES,
+} from "../jobs"
 import { orderRequirement } from "../load"
 import {
   BOOT_ID,
   CHECKOUT_MARK_WINDOW_MS,
-  clearCheckoutOffMark,
   markCheckoutPlacedWhileOff,
   markDraftConversionPlacedWhileOff,
   newOffMark,
+  newOnSeen,
   OFF_MARK_KEY,
+  ON_SEEN_KEY,
   parseOffMark,
+  recordCartSeenOn,
+  UNTRACKED_ALERTED_KEY,
   validOffMark,
 } from "../off-marks"
 import { resolveOptions } from "../options"
@@ -27,9 +42,11 @@ import NavexaAgeCheckModuleService from "../../modules/navexa_agecheck/service"
 import { checkoutCart, checkoutOrder, fakeAgeCheck, fakeContainer, fakeDeps, LIVE_FULFIL, LIVE_START } from "./fake-agecheck"
 
 // Orders placed while mode was "off" (0.1.1): the per-order mark only a process in mode off writes
-// (the validate hook for a checkout, the convert-to-order route for a draft), the rule that exempts
-// an untracked order only with a valid mark, every guarded path failing closed without one, and the
-// recovery for an untracked order (one alert from the sweep, the Retry clearance hint).
+// (the validate hook for a checkout, the convert-to-order route for a draft), the on_seen row only a
+// process with checks on writes (it voids the cart's mark), the rule that exempts an untracked order
+// only with a valid mark, every guarded path failing closed without one, processes in different
+// modes completing one cart, and the recovery for an untracked order (one alert from the sweep,
+// the Retry clearance hint).
 
 const NOW = new Date("2026-11-25T12:00:00Z")
 const CREATED = "2026-11-25T11:00:00.000Z"
@@ -67,7 +84,7 @@ describe("the mark", () => {
     for (const raw of [undefined, null, "", "{", "[]", "true", 7, { v: 1 }]) expect(parseOffMark(raw)).toBeNull()
   })
 
-  it("a draft_order mark counts for the order it names, a checkout mark for its cart's order created around it", () => {
+  it("a draft_order mark counts for the order it names, a checkout mark for its cart's order created just after it", () => {
     const subject = { id: "order_01", cart_id: "cart_01", created_at: CREATED }
     expect(validOffMark({ order: draftMark() }, subject)).toBe(true)
     expect(validOffMark({ order: draftMark("order_02") }, subject)).toBe(false)
@@ -80,15 +97,27 @@ describe("the mark", () => {
     expect(validOffMark(null, subject)).toBe(false)
   })
 
-  it("a checkout mark binds to the completion that wrote it: an order created outside the window is not exempt", () => {
+  it("a checkout mark binds to the completion that wrote it: an order created before it, or too long after, is not exempt", () => {
     const at = new Date("2026-11-25T10:00:00Z").getTime()
     const mark = { cart: checkoutMark({ at: new Date(at).toISOString() }) }
     const created = (ms: number) => ({ id: "order_01", cart_id: "cart_01", created_at: new Date(at + ms).toISOString() })
+    expect(validOffMark(mark, created(0))).toBe(true)
     expect(validOffMark(mark, created(2000))).toBe(true)
-    expect(validOffMark(mark, created(CHECKOUT_MARK_WINDOW_MS.after))).toBe(true)
-    expect(validOffMark(mark, created(CHECKOUT_MARK_WINDOW_MS.after + 1))).toBe(false)
-    expect(validOffMark(mark, created(-CHECKOUT_MARK_WINDOW_MS.before))).toBe(true)
-    expect(validOffMark(mark, created(-CHECKOUT_MARK_WINDOW_MS.before - 1))).toBe(false)
+    expect(validOffMark(mark, created(CHECKOUT_MARK_WINDOW_MS))).toBe(true)
+    expect(validOffMark(mark, created(CHECKOUT_MARK_WINDOW_MS + 1))).toBe(false)
+    // The order existed before the off process wrote the mark: another completion placed it.
+    expect(validOffMark(mark, created(-1))).toBe(false)
+    expect(validOffMark(mark, created(-30e3))).toBe(false)
+  })
+
+  it("a cart a process with checks on saw has no valid checkout mark, whatever the on_seen row holds; a draft_order mark is unaffected", () => {
+    const subject = { id: "order_01", cart_id: "cart_01", created_at: CREATED }
+    const seen = JSON.stringify(newOnSeen("after-payment", new Date("2026-11-25T10:59:57Z")))
+    expect(validOffMark({ cart: checkoutMark(), cartSeenOn: seen }, subject)).toBe(false)
+    for (const junk of ["", "{", "x", 0, false, {}]) expect(validOffMark({ cart: checkoutMark(), cartSeenOn: junk }, subject)).toBe(false)
+    expect(validOffMark({ cart: checkoutMark(), cartSeenOn: undefined }, subject)).toBe(true)
+    expect(validOffMark({ cart: checkoutMark(), cartSeenOn: null }, subject)).toBe(true)
+    expect(validOffMark({ order: draftMark(), cartSeenOn: seen }, { ...subject, cart_id: null })).toBe(true)
   })
 })
 
@@ -171,35 +200,67 @@ describe("only a process in mode off writes a mark", () => {
       const svc = Object.create(NavexaAgeCheckModuleService.prototype)
       svc.options_ = resolveOptions({ startApiKey: LIVE_START, fulfillmentApiKey: LIVE_FULFIL, returnUrl: "https://shop.example/checkout", mode })
       svc.putSetting_ = jest.fn(async () => undefined)
+      const rows = new Map<string, string>([[OFF_MARK_KEY.cart("cart_01"), checkoutMark()]])
       svc.listSettings = jest.fn(async (filter: { key: string | string[] }) => {
         const keys = Array.isArray(filter.key) ? filter.key : [filter.key]
-        return keys.includes(OFF_MARK_KEY.cart("cart_01")) ? [{ id: "acst_1", key: OFF_MARK_KEY.cart("cart_01"), value: checkoutMark() }] : []
+        return keys.filter((k) => rows.has(k)).map((k) => ({ id: `acst_${k}`, key: k, value: rows.get(k) }))
       })
+      svc.createSettings = jest.fn(async ({ key, value }: { key: string; value: string }) => void rows.set(key, value))
       svc.deleteSettings = jest.fn(async () => undefined)
-      return { svc, marks: svc.offMarkStore() }
+      return { svc, rows, marks: svc.offMarkStore() }
     }
     const mark = newOffMark("draft_order", { order_id: "order_01" }, NOW)
     for (const mode of ["pre-payment", "after-payment"] as const) {
-      const { svc, marks } = store(mode)
+      const { svc, rows, marks } = store(mode)
       await expect(marks.writeOrder("order_01", mark)).rejects.toThrow(/only a process with mode "off"/)
       await expect(marks.writeCart("cart_01", mark)).rejects.toThrow(/only a process with mode "off"/)
       expect(svc.putSetting_).not.toHaveBeenCalled()
-      // Clearing is what an on process does at checkout.
-      await marks.clearCart("cart_01")
-      expect(svc.deleteSettings).toHaveBeenCalledWith(["acst_1"])
+      // Recording that it saw the cart is what an on process does at checkout; the first row stays.
+      await marks.markCartSeenOn("cart_01", newOnSeen(mode, NOW))
+      await marks.markCartSeenOn("cart_01", newOnSeen(mode, new Date(NOW.getTime() + 1000)))
+      expect(svc.createSettings).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(rows.get(ON_SEEN_KEY.cart("cart_01"))!)).toEqual({ v: 1, mode, boot_id: BOOT_ID, at: NOW.toISOString() })
+      expect(await marks.find("order_01", "cart_01")).toEqual({ order: undefined, cart: checkoutMark(), cartSeenOn: rows.get(ON_SEEN_KEY.cart("cart_01")) })
+      expect(svc.listSettings).toHaveBeenLastCalledWith({ key: [OFF_MARK_KEY.order("order_01"), OFF_MARK_KEY.cart("cart_01"), ON_SEEN_KEY.cart("cart_01")] }, { take: 3 })
     }
-    const { svc, marks } = store("off")
+    const { svc, rows, marks } = store("off")
     await marks.writeOrder("order_01", mark)
     expect(svc.putSetting_).toHaveBeenCalledWith(OFF_MARK_KEY.order("order_01"), JSON.stringify(mark))
-    // The generic setting writer (deps.settings.set) never writes a mark, in any mode.
+    await expect(marks.markCartSeenOn("cart_01", newOnSeen("pre-payment", NOW))).rejects.toThrow(/mode "off" never records an on_seen row/)
+    expect(rows.has(ON_SEEN_KEY.cart("cart_01"))).toBe(false)
+    // The generic setting writer (deps.settings.set) never writes a mark, an on_seen row or an alert record, in any mode.
     for (const mode of ["off", "pre-payment"] as const) {
       const s = store(mode).svc
       await expect(s.deps().settings.set(OFF_MARK_KEY.order("order_01"), JSON.stringify(mark))).rejects.toThrow(/written only by a process with mode "off"/)
       await expect(s.setSetting(OFF_MARK_KEY.cart("cart_01"), JSON.stringify(mark))).rejects.toThrow(/written only by a process with mode "off"/)
+      await expect(s.setSetting(ON_SEEN_KEY.cart("cart_01"), "{}")).rejects.toThrow(/on_seen:\* settings are written only by a process with checks on/)
+      await expect(s.deps().settings.set(UNTRACKED_ALERTED_KEY("order_01"), NOW.toISOString())).rejects.toThrow(/untracked_alerted:\* settings are written only by the release sweep/)
       expect(s.putSetting_).not.toHaveBeenCalled()
+      expect(s.createSettings).not.toHaveBeenCalled()
     }
-    expect(await marks.find("order_01", "cart_01")).toEqual({ order: undefined, cart: checkoutMark() })
-    expect(svc.listSettings).toHaveBeenLastCalledWith({ key: [OFF_MARK_KEY.order("order_01"), OFF_MARK_KEY.cart("cart_01")] }, { take: 2 })
+    // A cartless order reads only its own mark.
+    expect(await marks.find("order_01", null)).toEqual({ order: undefined, cart: undefined, cartSeenOn: undefined })
+  })
+
+  it("the module's stores insert an on_seen row or an alert record once, even when two processes insert it at once", async () => {
+    const svc = Object.create(NavexaAgeCheckModuleService.prototype)
+    svc.options_ = resolveOptions({ startApiKey: LIVE_START, fulfillmentApiKey: LIVE_FULFIL, returnUrl: "https://shop.example/checkout", mode: "after-payment" })
+    const rows = new Map<string, string>()
+    svc.listSettings = jest.fn(async (filter: { key: string }) => (rows.has(filter.key) ? [{ id: "acst_1" }] : []))
+    // The other process's insert lands between this one's read and its insert: the unique index refuses it.
+    svc.createSettings = jest.fn(async ({ key }: { key: string }) => {
+      rows.set(key, "theirs")
+      throw new Error('duplicate key value violates unique constraint "IDX_navexa_agecheck_setting_key"')
+    })
+    await expect(svc.offMarkStore().markCartSeenOn("cart_01", newOnSeen("after-payment", NOW))).resolves.toBeUndefined()
+    await expect(svc.untrackedAlertStore().record("order_01", NOW)).resolves.toBeUndefined()
+    expect(await svc.untrackedAlertStore().has("order_01")).toBe(true)
+    expect(await svc.untrackedAlertStore().has("order_02")).toBe(false)
+    // Any other insert error still throws (the hook then refuses the cart).
+    svc.createSettings = jest.fn(async () => {
+      throw new Error("db down")
+    })
+    await expect(svc.offMarkStore().markCartSeenOn("cart_02", newOnSeen("after-payment", NOW))).rejects.toThrow("db down")
   })
 
   function hookEnv(mode: "off" | "pre-payment" | "after-payment") {
@@ -215,37 +276,49 @@ describe("only a process in mode off writes a mark", () => {
       (e: Error) => e.message
     )
 
-  it("the validate hook in mode off admits the cart and marks it", async () => {
+  it("the validate hook in mode off admits the cart and marks it, and writes no on_seen row", async () => {
     const t = hookEnv("off")
     expect(await run(t)).toBe("ok")
     expect(parseOffMark(t.settings.get(OFF_MARK_KEY.cart("cart_01")))).toMatchObject({ mode: "off", source: "checkout", cart_id: "cart_01", boot_id: BOOT_ID })
+    expect(t.settings.has(ON_SEEN_KEY.cart("cart_01"))).toBe(false)
+    await recordCartSeenOn(t.deps, "cart_01")
+    expect(t.settings.has(ON_SEEN_KEY.cart("cart_01"))).toBe(false)
     // A forged agecheck_* key is refused even in mode off, and marks nothing.
     const forged = hookEnv("off")
     expect(await run(forged, checkoutCart({ metadata: { agecheck_status: "cleared" } }))).toMatch(/not been age-verified/)
     expect(forged.settings.size).toBe(0)
   })
 
-  it("the validate hook in any other mode never marks, and deletes a mark an off process left on the cart first", async () => {
+  it("the validate hook in any other mode never marks, and records that it saw the cart before deciding, on refusal and admission alike", async () => {
     for (const mode of ["pre-payment", "after-payment"] as const) {
       const t = hookEnv(mode)
+      // A mark an off process left on the cart (its completion failed after the check).
       t.settings.set(OFF_MARK_KEY.cart("cart_01"), checkoutMark())
-      // pre-payment refuses this cart (no pass), after-payment admits it: neither leaves a mark.
+      // pre-payment refuses this cart (no pass), after-payment admits it: both record the cart, neither marks it.
       expect(await run(t)).toBe(mode === "pre-payment" ? "This order has not been age-verified. Please confirm you are 21 or older and try again." : "ok")
-      expect(t.settings.has(OFF_MARK_KEY.cart("cart_01"))).toBe(false)
+      expect(JSON.parse(t.settings.get(ON_SEEN_KEY.cart("cart_01"))!)).toEqual({ v: 1, mode, boot_id: BOOT_ID, at: expect.any(String) })
+      expect(t.settings.get(OFF_MARK_KEY.cart("cart_01"))).toBe(checkoutMark())
+      // The mark left on the cart exempts no order placed from it.
+      const marks = await t.deps.offMarks!.find("order_01", "cart_01")
+      expect(validOffMark(marks, { id: "order_01", cart_id: "cart_01", created_at: CREATED })).toBe(false)
     }
   })
 
-  it("a repeat completion in an on process (a payment webhook after an off server placed the order) keeps that order's mark", async () => {
+  it("a repeat completion in an on process (a payment webhook after an off server placed the order) keeps that order's mark valid", async () => {
     const t = hookEnv("pre-payment")
     t.settings.set(OFF_MARK_KEY.cart("cart_01"), checkoutMark())
     expect(await run(t, checkoutCart({ completed_at: CREATED }))).toBe("ok")
     expect(t.settings.get(OFF_MARK_KEY.cart("cart_01"))).toBe(checkoutMark())
+    expect(t.settings.has(ON_SEEN_KEY.cart("cart_01"))).toBe(false)
   })
 
-  it("the validate hook refuses (never fails open) when an on process cannot delete the cart's mark", async () => {
-    const t = hookEnv("after-payment")
-    jest.spyOn(t.deps.offMarks!, "clearCart").mockRejectedValueOnce(new Error("db down"))
-    expect(await run(t)).toMatch(/temporarily unavailable/)
+  it("the validate hook refuses (never fails open) when an on process cannot record that it saw the cart, before it decides", async () => {
+    // after-payment would admit this cart, pre-payment would refuse it as unverified: the write comes first in both.
+    for (const mode of ["after-payment", "pre-payment"] as const) {
+      const t = hookEnv(mode)
+      jest.spyOn(t.deps.offMarks!, "markCartSeenOn").mockRejectedValueOnce(new Error("db down"))
+      expect(await run(t)).toMatch(/temporarily unavailable/)
+    }
   })
 
   function convert(container: unknown, status: number, params: Record<string, string> = { id: "order_01" }) {
@@ -282,6 +355,108 @@ describe("only a process in mode off writes a mark", () => {
     // No plugin: the conversion is never in the way.
     const bare = await convert(fakeContainer().container, 200)
     expect(bare.next).toHaveBeenCalledWith()
+  })
+})
+
+type ScanRow = { id: string; created_at: string; updated_at: string; sales_channel_id?: string }
+/** A fake pg that runs UNTRACKED_ORDERS_SQL's filter and keyset over rows (ISO strings compare like timestamps). */
+function pgOver(rows: ScanRow[]) {
+  return {
+    raw: jest.fn(async (sql: string, bindings: any[] = []) => {
+      if (sql === HELD_ORDERS_SQL || sql === EXPIRED_ORDERS_SQL) return { rows: [] }
+      if (sql !== UNTRACKED_ORDERS_SQL) throw new Error("unexpected sql")
+      const [installed, until, afterAt, afterId, channels, limit] = bindings
+      const exempt: string[] = JSON.parse(channels)
+      const after = (r: ScanRow) => r.updated_at > afterAt || (r.updated_at === afterAt && r.id > afterId)
+      return {
+        rows: rows
+          .filter((r) => r.created_at >= installed && r.updated_at < until && after(r) && !exempt.includes(r.sales_channel_id ?? ""))
+          .sort((a, b) => (a.updated_at + a.id < b.updated_at + b.id ? -1 : 1))
+          .slice(0, limit)
+          .map((r) => ({ ...r })),
+      }
+    }),
+  }
+}
+const scanRow = (o: { id: string; created_at?: unknown; sales_channel_id?: unknown }, updated_at?: string): ScanRow => ({
+  id: o.id,
+  created_at: o.created_at as string,
+  updated_at: updated_at ?? (o.created_at as string),
+  sales_channel_id: o.sales_channel_id as string,
+})
+
+describe("processes in different modes completing one cart (a rolling restart; Medusa's default lock is per process)", () => {
+  /** One process: its own deps (its mode) over the one settings table every process shares. */
+  function processOf(mode: "off" | "pre-payment" | "after-payment", table: Map<string, string>) {
+    const { deps } = fakeDeps(fakeAgeCheck().client, { options: { mode }, settings: table })
+    const complete = (cart = checkoutCart()) => {
+      const env = fakeContainer([], { carts: [cart] })
+      env.registry.navexa_agecheck = { deps: () => deps }
+      return agecheckValidateCompleteCart({ input: { id: cart.id }, cart }, { container: env.container }).then(
+        () => "ok",
+        (e: Error) => e.message
+      )
+    }
+    return { deps, complete }
+  }
+  const markAt = (table: Map<string, string>) => new Date(parseOffMark(table.get(OFF_MARK_KEY.cart("cart_01")))!.at).getTime()
+
+  it("an off process's mark written after an after-payment process admitted the cart exempts neither order that process places", async () => {
+    const table = new Map<string, string>()
+    const on = processOf("after-payment", table)
+    const off = processOf("off", table)
+    // B (after-payment, checks on) admits the cart; A (off) admits it too and marks it after B's check.
+    expect(await on.complete()).toBe("ok")
+    expect(await off.complete()).toBe("ok")
+    expect(table.has(ON_SEEN_KEY.cart("cart_01"))).toBe(true)
+    const at = markAt(table)
+    // B creates the order: before A's mark (A read its cart before B completed it), or just after it.
+    for (const created of [at - 30e3, at, at + 1000]) {
+      const order = untracked({ created_at: new Date(created).toISOString() })
+      const env = fakeContainer([order])
+      expect(await orderRequirement(env.container, on.deps, order)).toEqual({ guarded: true, tracked: false, staffOrder: false })
+      // Its order.placed run processes it (0.1.1 before this fix skipped it as placed_while_off).
+      expect(await attachAndRelease(env.container, "order_01", "placed", { deps: on.deps })).toBe("pending")
+      expect(env.writes[0].metadata).toEqual({ agecheck_status: "held" })
+    }
+  })
+
+  it("the same race with the mark written first: the on process's check voids it", async () => {
+    const table = new Map<string, string>()
+    const on = processOf("after-payment", table)
+    const off = processOf("off", table)
+    expect(await off.complete()).toBe("ok")
+    expect(await on.complete()).toBe("ok")
+    const order = untracked({ created_at: new Date(markAt(table) + 2000).toISOString() })
+    expect(await orderRequirement(fakeContainer([order]).container, on.deps, order)).toMatchObject({ guarded: true, tracked: false })
+  })
+
+  it("a cart a pre-payment server refused, then completed by an off worker's payment webhook, is held and alerted once, also after the worker is fixed", async () => {
+    const table = new Map<string, string>()
+    const server = processOf("pre-payment", table)
+    const worker = processOf("off", table)
+    expect(await server.complete()).toBe("This order has not been age-verified. Please confirm you are 21 or older and try again.")
+    expect(await worker.complete()).toBe("ok")
+    // The worker places the order right after its own mark: the time rule alone would accept it.
+    const order = untracked({ created_at: new Date(markAt(table) + 2000).toISOString() })
+    expect(validOffMark({ cart: table.get(OFF_MARK_KEY.cart("cart_01")) }, { id: order.id, cart_id: "cart_01", created_at: order.created_at })).toBe(true)
+    const fixed = processOf("pre-payment", table)
+    const env = fakeContainer([order])
+    expect(await orderRequirement(env.container, fixed.deps, order)).toEqual({ guarded: true, tracked: false, staffOrder: false })
+    const pg = pgOver([scanRow(order)])
+    const later = new Date(new Date(order.created_at as string).getTime() + 60 * 60e3)
+    expect(await alertUntrackedOrders(env.container, fixed.deps, pg, later)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(env.alerts()).toEqual([expect.objectContaining({ reason: "untracked_order", order_id: "order_01" })])
+    expect(table.has(UNTRACKED_ALERTED_KEY("order_01"))).toBe(true)
+  })
+
+  it("an off process alone (every process off, then on) still exempts the order it placed", async () => {
+    const table = new Map<string, string>()
+    const off = processOf("off", table)
+    expect(await off.complete()).toBe("ok")
+    const order = untracked({ created_at: new Date(markAt(table) + 2000).toISOString() })
+    const on = processOf("pre-payment", table)
+    expect(await orderRequirement(fakeContainer([order]).container, on.deps, order)).toEqual({ guarded: false, reason: "placed_while_off" })
   })
 })
 
@@ -377,24 +552,8 @@ describe("the release run and the admin view", () => {
 })
 
 describe("alertUntrackedOrders (release sweep)", () => {
-  type Row = { id: string; created_at: string; sales_channel_id?: string }
-  /** A fake pg that runs UNTRACKED_ORDERS_SQL's keyset over rows (ISO strings compare like timestamps). */
-  function pgOver(rows: Row[]) {
-    return {
-      raw: jest.fn(async (sql: string, [until, afterAt, afterId, channels, limit]: any[]) => {
-        if (sql !== UNTRACKED_ORDERS_SQL) throw new Error("unexpected sql")
-        const exempt: string[] = JSON.parse(channels)
-        const after = (r: Row) => r.created_at > afterAt || (r.created_at === afterAt && r.id > afterId)
-        return {
-          rows: rows
-            .filter((r) => r.created_at < until && after(r) && !exempt.includes(r.sales_channel_id ?? ""))
-            .sort((a, b) => (a.created_at + a.id < b.created_at + b.id ? -1 : 1))
-            .slice(0, limit),
-        }
-      }),
-    }
-  }
   const order = (id: string, created_at: string, over: Record<string, unknown> = {}) => untracked({ id, created_at, cart: { id: `cart_${id}` }, ...over })
+  const INSTALLED = new Date("2026-11-01T00:00:00Z")
 
   it("alerts once per guarded order with no AgeCheck state, skipping marked and exempt ones, and resumes where it stopped", async () => {
     const orders = [
@@ -404,23 +563,65 @@ describe("alertUntrackedOrders (release sweep)", () => {
       order("o4", "2026-11-25T08:00:03.000Z", { cart: null }),
     ]
     const e = fakeContainer(orders)
-    const { deps, settings } = fakeDeps(fakeAgeCheck().client, { options: { exemptSalesChannelIds: ["sc_wholesale"] }, installedAt: new Date("2026-11-01T00:00:00Z") })
+    const { deps, settings } = fakeDeps(fakeAgeCheck().client, { options: { exemptSalesChannelIds: ["sc_wholesale"] }, installedAt: INSTALLED })
     settings.set(OFF_MARK_KEY.cart("cart_o3"), checkoutMark({ cart_id: "cart_o3", at: "2026-11-25T08:00:01.000Z" }))
-    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string, sales_channel_id: o.sales_channel_id as string })))
+    const pg = pgOver(orders.map((o) => scanRow(o)))
 
     // The exempt channel's order is left out by the query itself.
     expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 3, alerted: 2, error: 0 })
     const [, bindings] = pg.raw.mock.calls[0]
-    expect(bindings).toEqual([new Date(NOW.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString(), "2026-11-01T00:00:00.000Z", "", '["sc_wholesale"]', 100])
+    expect(bindings).toEqual([INSTALLED.toISOString(), new Date(NOW.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString(), INSTALLED.toISOString(), "", '["sc_wholesale"]', 100])
     expect(e.alerts()).toEqual([
       expect.objectContaining({ reason: "untracked_order", level: "error", order_id: "o1", extra: { created_at: "2026-11-25T08:00:00.000Z", staff_order: false } }),
       expect.objectContaining({ reason: "untracked_order", order_id: "o4", extra: expect.objectContaining({ staff_order: true }) }),
     ])
     expect(e.alerts()[0].message).toMatch(/press Retry clearance/)
-    expect(JSON.parse(settings.get(UNTRACKED_CURSOR_SETTING)!)).toEqual({ created_at: "2026-11-25T08:00:03.000Z", id: "o4" })
+    expect(JSON.parse(settings.get(UNTRACKED_CURSOR_SETTING)!)).toEqual({ updated_at: "2026-11-25T08:00:03.000Z", id: "o4" })
+    expect([...settings.keys()].filter((k) => k.startsWith("untracked_alerted:")).sort()).toEqual([UNTRACKED_ALERTED_KEY("o1"), UNTRACKED_ALERTED_KEY("o4")])
+    expect(settings.get(UNTRACKED_ALERTED_KEY("o1"))).toBe(NOW.toISOString())
     // The next sweep starts after the cursor: no order is alerted twice.
     expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
     expect(e.alerts()).toHaveLength(2)
+  })
+
+  it("alerts a draft converted without a mark after the scan passed its creation, once (the draft keeps its created_at)", async () => {
+    const draft = order("d1", "2026-11-23T12:00:00.000Z", { cart: null })
+    const regular = order("r1", "2026-11-24T12:00:00.000Z")
+    const e = fakeContainer([draft, regular])
+    const { deps } = fakeDeps(fakeAgeCheck().client, { installedAt: INSTALLED })
+    // The draft is not an order yet: the query leaves it out (is_draft_order).
+    const rows = [scanRow(regular)]
+    const pg = pgOver(rows)
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    // Converted later in mode off without a mark (host code calling convertDraftOrderWorkflow, a lost
+    // mark write) or while on with a failed order.placed run: status and is_draft_order change, so
+    // updated_at moves; created_at does not.
+    rows.push(scanRow(draft, "2026-11-25T11:50:00.000Z"))
+    // Inside its grace period it is left to its order.placed run.
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    const later = new Date(NOW.getTime() + 20 * 60e3)
+    expect(await alertUntrackedOrders(e.container, deps, pg, later)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, later)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(e.alerts().map((a) => [a.order_id, a.extra])).toEqual([
+      ["r1", { created_at: "2026-11-24T12:00:00.000Z", staff_order: false }],
+      ["d1", { created_at: "2026-11-23T12:00:00.000Z", staff_order: true }],
+    ])
+  })
+
+  it("an alerted order that changes again comes round again and is not alerted twice; an exempt one is checked again", async () => {
+    const orders = [order("o1", "2026-11-25T08:00:00.000Z"), order("o2", "2026-11-25T08:00:01.000Z", { cart: null })]
+    const e = fakeContainer(orders)
+    const { deps } = fakeDeps(fakeAgeCheck().client, { options: { staffOrders: "exempt" }, installedAt: INSTALLED })
+    const rows = orders.map((o) => scanRow(o))
+    const pg = pgOver(rows)
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 2, alerted: 1, error: 0 })
+    // Staff edit both orders (a note, an address): both are scanned again; o1 is not alerted again,
+    // o2 (a staff order the store exempts) is still exempt.
+    for (const r of rows) r.updated_at = "2026-11-25T11:00:00.000Z"
+    const load = jest.spyOn(deps.untrackedAlerts!, "has")
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 2, alerted: 0, error: 0 })
+    expect(load.mock.calls.map(([id]) => id)).toEqual(["o1", "o2"])
+    expect(e.alerts().map((a) => a.order_id)).toEqual(["o1"])
   })
 
   it("reads up to UNTRACKED_PAGES pages per sweep, saving its place after each", async () => {
@@ -429,7 +630,7 @@ describe("alertUntrackedOrders (release sweep)", () => {
     )
     const e = fakeContainer(orders)
     const { deps, settings } = fakeDeps(fakeAgeCheck().client)
-    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string })))
+    const pg = pgOver(orders.map((o) => scanRow(o)))
     const set = jest.spyOn(deps.settings, "set")
     // Every order is held (no exemption here), so each one is alerted once.
     expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: UNTRACKED_BATCH * UNTRACKED_PAGES, alerted: UNTRACKED_BATCH * UNTRACKED_PAGES, error: 0 })
@@ -444,7 +645,7 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const orders = [order("o1", "2026-11-25T11:00:00.000Z"), order("o2", "2026-11-25T11:50:00.000Z")]
     const e = fakeContainer(orders)
     const { deps, settings } = fakeDeps(fakeAgeCheck().client)
-    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string })))
+    const pg = pgOver(orders.map((o) => scanRow(o)))
     jest.spyOn(deps.offMarks!, "find").mockRejectedValueOnce(new Error("db down"))
     expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 1 })
     expect(settings.has(UNTRACKED_CURSOR_SETTING)).toBe(false)
@@ -452,13 +653,38 @@ describe("alertUntrackedOrders (release sweep)", () => {
     expect(e.alerts().map((a) => a.order_id)).toEqual(["o1"])
   })
 
+  it("an alert whose record cannot be written comes again on the next sweep (at least once, never lost)", async () => {
+    const orders = [order("o1", "2026-11-25T08:00:00.000Z")]
+    const e = fakeContainer(orders)
+    const { deps } = fakeDeps(fakeAgeCheck().client)
+    const pg = pgOver(orders.map((o) => scanRow(o)))
+    jest.spyOn(deps.untrackedAlerts!, "record").mockRejectedValueOnce(new Error("db down"))
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 1 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(e.alerts().map((a) => a.order_id)).toEqual(["o1", "o1"])
+  })
+
   it("does nothing while mode is off, so the cursor never passes orders the mode will hold once it is back on", async () => {
     const orders = [order("o1", "2026-11-25T08:00:00.000Z")]
     const e = fakeContainer(orders)
     const { deps, settings } = fakeDeps(fakeAgeCheck().client, { options: { mode: "off" } })
-    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string })))
+    const pg = pgOver(orders.map((o) => scanRow(o)))
     expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
     expect(pg.raw).not.toHaveBeenCalled()
     expect(settings.size).toBe(0)
+  })
+
+  it("the sweep deletes on_seen rows older than ON_SEEN_TTL_DAYS and keeps newer ones", async () => {
+    const e = fakeContainer([])
+    const { deps, settings } = fakeDeps(fakeAgeCheck().client)
+    const day = 86400e3
+    settings.set(ON_SEEN_KEY.cart("cart_old"), JSON.stringify(newOnSeen("pre-payment", new Date(NOW.getTime() - (ON_SEEN_TTL_DAYS + 1) * day))))
+    settings.set(ON_SEEN_KEY.cart("cart_new"), JSON.stringify(newOnSeen("pre-payment", new Date(NOW.getTime() - (ON_SEEN_TTL_DAYS - 1) * day))))
+    const counts = await sweepHeldOrders(e.container, deps, pgOver([]), NOW)
+    expect(counts).toMatchObject({ error: 0, on_seen_deleted: 1 })
+    expect(settings.has(ON_SEEN_KEY.cart("cart_old"))).toBe(false)
+    expect(settings.has(ON_SEEN_KEY.cart("cart_new"))).toBe(true)
+    expect(ON_SEEN_TTL_DAYS).toBe(CART_CHECK_TTL_DAYS)
   })
 })

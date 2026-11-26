@@ -2,7 +2,7 @@
 // integration info and the cart-check store. Routes, subscribers, jobs and the validate hook get it
 // from the module service (agecheckDeps); unit tests build it from fakes.
 import type { AgeCheckClient } from "./client"
-import type { OffMark } from "./off-marks"
+import type { OffMark, OffMarks, OnSeen } from "./off-marks"
 import type { ResolvedOptions } from "./options"
 import type { GetIntegrationInfoResponse } from "./types"
 
@@ -43,15 +43,26 @@ export interface SettingStore {
 }
 
 /**
- * The marks of orders placed while the plugin ran with mode "off" (off-marks.ts), in the plugin's
- * own table. The write methods refuse unless this process runs with mode "off".
+ * The marks of orders placed while the plugin ran with mode "off" (off-marks.ts), and the on_seen
+ * rows of carts a process with checks on checked, in the plugin's own table. writeOrder and
+ * writeCart refuse unless this process runs with mode "off"; markCartSeenOn refuses when it does.
  */
 export interface OffMarkStore {
-  /** The stored marks of an order and of the cart it was placed from, unvalidated. */
-  find(orderId: string, cartId: string | null): Promise<{ order: unknown; cart: unknown }>
+  /** The stored marks of an order and of the cart it was placed from, and that cart's on_seen row, unvalidated. */
+  find(orderId: string, cartId: string | null): Promise<Required<OffMarks>>
   writeOrder(orderId: string, mark: OffMark): Promise<void>
   writeCart(cartId: string, mark: OffMark): Promise<void>
-  clearCart(cartId: string): Promise<void>
+  /** Records that a process with checks on saw the cart at completion. The first row stays (a repeat is no error). */
+  markCartSeenOn(cartId: string, seen: OnSeen): Promise<void>
+  /** Deletes on_seen rows created before `before` (a batch per call); answers how many. */
+  deleteSeenOlderThan(before: Date): Promise<number>
+}
+
+/** The release sweep's record of the untracked orders it alerted (one row per order), so it alerts each once. */
+export interface UntrackedAlertStore {
+  has(orderId: string): Promise<boolean>
+  /** The first record stays (a repeat is no error). */
+  record(orderId: string, at: Date): Promise<void>
 }
 
 export type AgeCheckDeps = {
@@ -69,6 +80,8 @@ export type AgeCheckDeps = {
    * fit: without it no mark is written or read, and every such order stays guarded.
    */
   offMarks?: OffMarkStore
+  /** The sweep's record of the untracked orders it alerted. Optional: without it, an order is alerted each time it is scanned. */
+  untrackedAlerts?: UntrackedAlertStore
 }
 
 type Container = { resolve: (key: string) => any }

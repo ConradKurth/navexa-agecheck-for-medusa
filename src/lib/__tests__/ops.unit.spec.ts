@@ -185,7 +185,7 @@ describe("jobs", () => {
     }
     const now = new Date("2026-11-25T12:00:00Z")
     const counts = await sweepHeldOrders(e.container, deps, pg, now)
-    expect(counts).toMatchObject({ scanned: 1, cleared: 1, expired: 1, error: 0, cart_checks_deleted: 0, untracked_scanned: 0, untracked_alerted: 0 })
+    expect(counts).toMatchObject({ scanned: 1, cleared: 1, expired: 1, error: 0, cart_checks_deleted: 0, on_seen_deleted: 0, untracked_scanned: 0, untracked_alerted: 0 })
     const [, bindings] = pg.raw.mock.calls[0]
     expect(bindings).toEqual(["2026-10-26T12:00:00.000Z", ...AGECHECK_REVIEW_REASONS, 50])
     expect(HELD_ORDERS_SQL).toMatch(/metadata->>'agecheck_status' IN \('held', 'pending'\)/)

@@ -6,8 +6,9 @@
 // Boot 2 is this suite's app on the same database with mode "pre-payment": the marked orders are not
 // held (they ship, the release run leaves them alone, the panel warns they were never verified);
 // an order an on process placed without a mark stays held, raises one untracked_order alert and
-// shows the Retry clearance hint; a mark an off process left on a cart is deleted by the first on
-// checkout of that cart.
+// shows the Retry clearance hint; an on checkout records that it saw the cart, which voids a mark an
+// off process left on it; a draft converted in mode off by host code (no route, so no mark) after
+// the sweep's scan passed its creation is still alerted, once.
 process.env.AGECHECK_FIXTURE_MODE = "pre-payment"
 
 import { mkdtempSync, readFileSync, rmSync } from "fs"
@@ -40,6 +41,7 @@ import { APP, freePort, medusaCli, startMedusa } from "../helpers/medusa-cli"
 jest.setTimeout(400 * 1000)
 
 const DB = `medusa-agecheck-modeoff-${process.env.JEST_WORKER_ID || "1"}`
+const DATABASE_URL = `postgres://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@${process.env.DB_HOST}:${process.env.DB_PORT}/${DB}`
 const admin = () => ({ headers: adminHeaders(), validateStatus: () => true })
 const agecheckKeys = (m: Record<string, unknown>) => Object.keys(m).filter((k) => k.startsWith("agecheck_"))
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
@@ -61,6 +63,11 @@ async function marks(): Promise<Record<string, Mark>> {
   return Object.fromEntries(rows.map((r) => [r.key, JSON.parse(r.value)]))
 }
 
+async function setting(key: string): Promise<string | undefined> {
+  const [row] = await sql<{ value: string }>(DB, `select value from navexa_agecheck_setting where key = $1 and deleted_at is null`, [key])
+  return row?.value
+}
+
 // What boot 1 leaves for boot 2.
 let store: Store
 let execCartId: string
@@ -77,7 +84,7 @@ beforeAll(async () => {
   await sql("postgres", `CREATE DATABASE ${quote(DB)}`)
   const dir = mkdtempSync(path.join(os.tmpdir(), "agecheck-modeoff-"))
   const env = {
-    DATABASE_URL: `postgres://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@${process.env.DB_HOST}:${process.env.DB_PORT}/${DB}`,
+    DATABASE_URL,
     AGECHECK_FIXTURE_MODE: "off",
     AGECHECK_BOOT_OUT: path.join(dir, "boot.json"),
   }
@@ -215,7 +222,7 @@ medusaIntegrationTestRunner({
       expect(alerts.map((a) => a.reason)).not.toContain("validate_not_wired")
     })
 
-    it("the untracked-order query skips exempt channels and every order up to its cursor, in Postgres", async () => {
+    it("the untracked-order query skips exempt channels, tracked orders and every order up to its cursor, in the order orders last changed, in Postgres", async () => {
       const container = getContainer()
       const orderModule = container.resolve(Modules.ORDER)
       const create = async (salesChannelId: string, metadata: Record<string, unknown> = {}) =>
@@ -227,7 +234,7 @@ medusaIntegrationTestRunner({
       const [installed] = await sql<{ value: string }>(DB, `select value from navexa_agecheck_setting where key = 'installed_at'`)
       const until = new Date(Date.now() + 60e3).toISOString()
       const ids = async (afterAt: string, afterId: string, channels: string[]) =>
-        (await pg.raw(UNTRACKED_ORDERS_SQL, [until, afterAt, afterId, JSON.stringify(channels), 100])).rows as Array<{ id: string; created_at: string }>
+        (await pg.raw(UNTRACKED_ORDERS_SQL, [installed.value, until, afterAt, afterId, JSON.stringify(channels), 100])).rows as Array<{ id: string; created_at: string; updated_at: string }>
       const all = await ids(installed.value, "", [])
       // Boot 1's three orders, then the two untracked ones created here; never the tracked one.
       expect(all.map((r) => r.id).sort()).toEqual([execOrderId, httpOrderId, draftOrderId, storefront, wholesale].sort())
@@ -235,7 +242,13 @@ medusaIntegrationTestRunner({
       expect((await ids(installed.value, "", [store.wholesaleChannelId])).map((r) => r.id)).not.toContain(wholesale)
       // The cursor is the text Postgres returned: resuming after a row never returns it again.
       const third = all[2]
-      expect((await ids(third.created_at, third.id, [])).map((r) => r.id)).toEqual(all.slice(3).map((r) => r.id))
+      expect((await ids(third.updated_at, third.id, [])).map((r) => r.id)).toEqual(all.slice(3).map((r) => r.id))
+      // An order that changes after the cursor passed it comes round again (its created_at stays).
+      const first = all[0]
+      await orderModule.updateOrders([{ id: first.id, metadata: { note: "staff edit" } } as any])
+      const again = await ids(all[4].updated_at, all[4].id, [])
+      expect(again.map((r) => r.id)).toEqual([first.id])
+      expect(again[0].created_at).toBe(first.created_at)
     })
 
     it("a mark an off process left on a cart never reaches an order an on process places", async () => {
@@ -251,7 +264,9 @@ medusaIntegrationTestRunner({
       const refused = await complete(api, cartId, headers)
       expect(refused.status).toBe(400)
       expect(refused.data.message).toMatch(/not been age-verified/)
-      expect((await marks())[`placed_while_off:cart:${cartId}`]).toBeUndefined()
+      // The refusing process recorded that it saw the cart: no off mark on it exempts an order from now on.
+      expect(JSON.parse((await setting(`on_seen:cart:${cartId}`))!)).toMatchObject({ v: 1, mode: "pre-payment", boot_id: expect.any(String) })
+      expect((await marks())[`placed_while_off:cart:${cartId}`]).toMatchObject({ boot_id: "an-off-process" })
 
       // The shopper passes and completes: the order is on the AgeCheck track, and boot 2 wrote no mark.
       const start = await startCheck(api, cartId, headers)
@@ -261,8 +276,77 @@ medusaIntegrationTestRunner({
       expect(done.status).toBe(200)
       const orderId = done.data.order.id
       expect(["held", "cleared"]).toContain((await orderMetadata(container, orderId)).agecheck_status)
-      expect((await marks())[`placed_while_off:cart:${cartId}`]).toBeUndefined()
+      expect((await marks())[`placed_while_off:cart:${cartId}`]).toMatchObject({ boot_id: "an-off-process" })
       expect((await api.get(`/admin/orders/${orderId}/agecheck`, admin())).data).toMatchObject({ placed_while_off: false, agecheck: { guarded: true } })
+    })
+
+    it("on_seen rows in Postgres: two processes recording one cart at once leave one row; the sweep deletes rows older than 30 days and no other row", async () => {
+      const container = getContainer()
+      const deps = agecheckDeps(container)
+      const seen = (at: string) => ({ v: 1 as const, mode: "pre-payment" as const, boot_id: "a-process", at })
+      // Both read "no row" and insert; the unique index refuses one insert, which is no error.
+      await Promise.all([deps.offMarks!.markCartSeenOn("cart_race", seen("2026-11-26T00:00:00.000Z")), deps.offMarks!.markCartSeenOn("cart_race", seen("2026-11-26T00:00:01.000Z"))])
+      expect(await sql(DB, `select key from navexa_agecheck_setting where key = 'on_seen:cart:cart_race' and deleted_at is null`)).toHaveLength(1)
+      await sql(DB, `insert into navexa_agecheck_setting (id, key, value, created_at) values ($1, $2, '{}', now() - interval '31 days'), ($3, $4, '{}', now() - interval '31 days')`, [
+        "acst_old_seen",
+        "on_seen:cart:cart_old",
+        "acst_not_seen",
+        "onXseen:cart:cart_old",
+      ])
+      const counts = await sweepHeldOrders(container, deps, container.resolve(ContainerRegistrationKeys.PG_CONNECTION), new Date(Date.now() + 20 * 60e3))
+      expect(counts).toMatchObject({ error: 0, on_seen_deleted: 1 })
+      expect(await setting("on_seen:cart:cart_old")).toBeUndefined()
+      expect(await setting("onXseen:cart:cart_old")).toBe("{}")
+      expect(await setting("on_seen:cart:cart_race")).toEqual(expect.any(String))
+    })
+
+    it("a draft converted in mode off without a mark, after the sweep's scan passed its creation, is held and alerted once", async () => {
+      const container = getContainer()
+      const alerts: any[] = []
+      container.resolve(Modules.EVENT_BUS).subscribe("agecheck.alert", async (e: any) => void alerts.push(e?.data ?? e))
+      const untrackedAlerts = (orderId: string) => alerts.filter((a) => a.reason === "untracked_order" && a.order_id === orderId)
+      const deps = agecheckDeps(container)
+      const pg = container.resolve(ContainerRegistrationKeys.PG_CONNECTION)
+      const sweep = () => sweepHeldOrders(container, deps, pg, new Date(Date.now() + 20 * 60e3))
+
+      // A staff draft, then a later order the scan passes (untracked: alerted itself).
+      const created = await api.post(
+        "/admin/draft-orders",
+        { region_id: store.regionId, sales_channel_id: store.salesChannelId, email: "ada@example.com", items: [{ variant_id: store.variantId, quantity: 1 }], shipping_address: ADDRESS, billing_address: ADDRESS },
+        admin()
+      )
+      expect(created.status).toBe(200)
+      const draftId = created.data.draft_order.id as string
+      const [later] = await container.resolve(Modules.ORDER).createOrders([
+        { currency_code: "usd", region_id: store.regionId, sales_channel_id: store.salesChannelId, email: "ada@example.com", shipping_address: ADDRESS, billing_address: ADDRESS } as any,
+      ])
+      expect(await sweep()).toMatchObject({ error: 0 })
+      await waitFor(async () => untrackedAlerts(later.id), (list) => list.length === 1)
+      expect(untrackedAlerts(draftId)).toEqual([])
+      const [draft] = await sql<{ created_at: string }>(DB, `select created_at::text as created_at from "order" where id = $1`, [draftId])
+      const cursor = JSON.parse((await setting("untracked_scan_cursor"))!)
+      expect(new Date(cursor.updated_at).getTime()).toBeGreaterThan(new Date(draft.created_at).getTime())
+
+      // Host code converts it in a process with mode off: no route, so no mark.
+      await medusaCli(["exec", path.join(__dirname, "../helpers/mode-off-convert.ts")], { DATABASE_URL, AGECHECK_FIXTURE_MODE: "off", AGECHECK_DRAFT_ORDER_ID: draftId })
+      const [converted] = await sql<{ is_draft_order: boolean; status: string; created_at: string }>(DB, `select is_draft_order, status, created_at::text as created_at from "order" where id = $1`, [draftId])
+      expect(converted).toEqual({ is_draft_order: false, status: "pending", created_at: draft.created_at })
+      expect((await marks())[`placed_while_off:order:${draftId}`]).toBeUndefined()
+      expect(agecheckKeys(await orderMetadata(container, draftId))).toEqual([])
+
+      // Back in this process (mode pre-payment): the order is held, and the sweep alerts it once.
+      expect(await sweep()).toMatchObject({ error: 0 })
+      await waitFor(async () => untrackedAlerts(draftId), (list) => list.length >= 1)
+      expect(await sweep()).toMatchObject({ error: 0, untracked_alerted: 0 })
+      await new Promise((r) => setTimeout(r, 300))
+      expect(untrackedAlerts(draftId)).toHaveLength(1)
+      expect(untrackedAlerts(draftId)[0]).toMatchObject({ level: "error", extra: { created_at: draft.created_at, staff_order: true } })
+      expect(untrackedAlerts(later.id)).toHaveLength(1)
+      expect(await setting(`untracked_alerted:${draftId}`)).toEqual(expect.any(String))
+      const view = await api.get(`/admin/orders/${draftId}/agecheck`, admin())
+      expect(view.data).toMatchObject({ placed_while_off: false, agecheck: { guarded: true, status: "held", untracked: true } })
+      const items = await orderItems(container, draftId)
+      expect((await api.post(`/admin/orders/${draftId}/fulfillments`, { items, location_id: store.stockLocationId }, admin())).status).toBe(409)
     })
   },
 })

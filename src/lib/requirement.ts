@@ -35,9 +35,10 @@ export type RequirementSubject = {
   /** Orders only: the order's id (a draft_order mark names it). */
   id?: string | null
   /**
-   * Orders only: the marks a process in mode "off" stored when it placed the order, read from the
-   * plugin's own table and never from metadata (orderRequirement reads them for an untracked order
-   * the rules would otherwise hold). Only a valid mark exempts (validOffMark).
+   * Orders only: the marks a process in mode "off" stored when it placed the order, and the cart's
+   * on_seen row, read from the plugin's own table and never from metadata (orderRequirement reads
+   * them for an untracked order the rules would otherwise hold). Only a valid mark exempts
+   * (validOffMark).
    */
   offMarks?: OffMarks | null
 }

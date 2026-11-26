@@ -7,7 +7,7 @@ import { mergeMetadata } from "@medusajs/framework/utils"
 import { AgeCheckError } from "../client"
 import type { AgeCheckDeps, CartCheckRow, KeyKind } from "../deps"
 import type { AgeCheckCart, AgeCheckOrder } from "../load"
-import { OFF_MARK_KEY, OFF_MARK_PREFIX } from "../off-marks"
+import { OFF_MARK_KEY, ON_SEEN_KEY, ON_SEEN_PREFIX, reservedSettingError, UNTRACKED_ALERTED_KEY } from "../off-marks"
 import { resolveOptions, type AgeCheckPluginOptions } from "../options"
 import type { GetIntegrationInfoResponse } from "../types"
 
@@ -291,7 +291,14 @@ export const LIVE_INFO: GetIntegrationInfoResponse = {
 /** The plugin's dependencies over in-memory stores and a fake client. */
 export function fakeDeps(
   client: unknown,
-  over: { options?: AgeCheckPluginOptions; info?: Partial<Record<KeyKind, GetIntegrationInfoResponse | null>>; installedAt?: Date | null; rows?: CartCheckRow[] } = {}
+  over: {
+    options?: AgeCheckPluginOptions
+    info?: Partial<Record<KeyKind, GetIntegrationInfoResponse | null>>
+    installedAt?: Date | null
+    rows?: CartCheckRow[]
+    /** The settings table, shared by deps built for several processes (one per mode) on one database. */
+    settings?: Map<string, string>
+  } = {}
 ) {
   const options = resolveOptions({
     startApiKey: LIVE_START,
@@ -301,7 +308,7 @@ export function fakeDeps(
     ...over.options,
   })
   const rows = new Map<string, CartCheckRow>((over.rows ?? []).map((r) => [r.id, { ...r }]))
-  const settings = new Map<string, string>()
+  const settings = over.settings ?? new Map<string, string>()
   let n = 0
   const deps: AgeCheckDeps = {
     options,
@@ -312,15 +319,18 @@ export function fakeDeps(
     settings: {
       get: async (k) => settings.get(k) ?? null,
       set: async (k, v) => {
-        if (k.startsWith(OFF_MARK_PREFIX)) throw new Error("off marks are written only through offMarks")
+        const reserved = reservedSettingError(k)
+        if (reserved) throw reserved
         settings.set(k, v)
       },
     },
-    // As the module service stores them: settings rows, written only by a process in mode off.
+    // As the module service stores them: settings rows; marks written only by a process in mode off,
+    // on_seen rows only by a process in another mode.
     offMarks: {
       find: async (orderId, cartId) => ({
         order: settings.get(OFF_MARK_KEY.order(orderId)),
         cart: cartId ? settings.get(OFF_MARK_KEY.cart(cartId)) : undefined,
+        cartSeenOn: cartId ? settings.get(ON_SEEN_KEY.cart(cartId)) : undefined,
       }),
       writeOrder: async (orderId, mark) => {
         if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
@@ -330,7 +340,24 @@ export function fakeDeps(
         if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
         settings.set(OFF_MARK_KEY.cart(cartId), JSON.stringify(mark))
       },
-      clearCart: async (cartId) => void settings.delete(OFF_MARK_KEY.cart(cartId)),
+      markCartSeenOn: async (cartId, seen) => {
+        if (options.mode === "off") throw new Error("a process with mode off never records an on_seen row")
+        if (!settings.has(ON_SEEN_KEY.cart(cartId))) settings.set(ON_SEEN_KEY.cart(cartId), JSON.stringify(seen))
+      },
+      // The fake keeps no row times: an on_seen row's own `at` stands in for its created_at.
+      deleteSeenOlderThan: async (before) => {
+        let count = 0
+        for (const [k, v] of settings) {
+          if (k.startsWith(ON_SEEN_PREFIX) && new Date(JSON.parse(v).at).getTime() < before.getTime()) (settings.delete(k), count++)
+        }
+        return count
+      },
+    },
+    untrackedAlerts: {
+      has: async (orderId) => settings.has(UNTRACKED_ALERTED_KEY(orderId)),
+      record: async (orderId, at) => {
+        if (!settings.has(UNTRACKED_ALERTED_KEY(orderId))) settings.set(UNTRACKED_ALERTED_KEY(orderId), at.toISOString())
+      },
     },
     cartChecks: {
       find: async (cartId, hash) => [...rows.values()].find((r) => r.cart_id === cartId && r.ship_to_hash === hash) ?? null,

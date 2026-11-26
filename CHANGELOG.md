@@ -14,15 +14,23 @@ All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin
   `POST /admin/draft-orders/:id/convert-to-order` marks the converted order once it has answered
   2xx. The mark records the mode, the process's boot id and the time, in the plugin's settings table
   (no migration), where no route, metadata or import can write it. A process in another mode never
-  writes a mark, and its checkout deletes a mark an off process left on the cart. An untracked
-  order with a valid mark is exempt (reason `placed_while_off`); the order panel warns that it was
-  never age-verified. The `order.placed` subscriber writes no mark: the worker that runs it is not
-  always the process that placed the order.
-- An order without a mark stays held, as before (a crash, a host without the validate hook, an
-  order created around every workflow). It is no longer stranded silently: the release sweep emits
-  one `agecheck.alert` with reason `untracked_order` per such order, and the order panel shows
+  writes a mark. Before it decides, its checkout records that it saw the cart (`on_seen:cart:<id>`,
+  on refusal and admission alike), and no mark on such a cart exempts an order: during a rolling
+  restart a process with checks on and an off process can both complete one cart (Medusa's default
+  lock is per process), and a pre-payment server can refuse a cart that an off worker then completes
+  from the payment webhook. A checkout mark counts only for an order created after it, within 10
+  minutes. An untracked order with a valid mark is exempt (reason `placed_while_off`); the order
+  panel warns that it was never age-verified. The `order.placed` subscriber writes no mark: the
+  worker that runs it is not always the process that placed the order. The sweep deletes
+  `on_seen` rows after 30 days.
+- An order without a valid mark stays held, as before (a crash, a host without the validate hook, a
+  cart a process with checks on had seen, a draft converted outside the plugin's route, an order
+  created around every workflow). It is no longer stranded silently: the release sweep emits one
+  `agecheck.alert` with reason `untracked_order` per such order, and the order panel shows
   "Untracked order: placed while checks may have been off; press Retry clearance" (summary field
-  `untracked`).
+  `untracked`). The sweep walks orders in the order they last changed, so it also reaches a draft
+  converted long after it was created, and records each order it alerted
+  (`untracked_alerted:<order id>`) so none is alerted twice.
 - Retry clearance on such an order no longer raises a misleading `validate_not_wired` alert.
 
 ### Added

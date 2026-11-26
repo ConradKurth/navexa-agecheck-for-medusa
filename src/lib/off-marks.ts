@@ -5,15 +5,19 @@
 // - checkout: the completeCartWorkflow validate hook (agecheckValidateCompleteCart). It runs in the
 //   placing process on every completion path (the storefront route, a payment webhook, a script),
 //   before the order exists, so the mark is keyed by the cart. It counts only for the order that
-//   completion creates (created within CHECKOUT_MARK_WINDOW_MS of the mark).
+//   completion creates (created at most CHECKOUT_MARK_WINDOW_MS after the mark, never before it).
 // - a converted draft: the convert-to-order route, after it answered 2xx (a converted draft keeps
 //   its id, so the mark is keyed by the order).
-// A process in any other mode never writes a mark (the store refuses it too), and at checkout it
-// deletes the cart's mark, so a mark left by a failed off completion never reaches an order an on
-// process places. The order.placed subscriber writes none: the worker that consumes the event is not
-// always the process that placed the order, and a late or stray off worker would exempt orders an
-// on server placed. Marks live in the plugin's own table (navexa_agecheck_setting rows keyed
-// placed_while_off:...), which no core route, no cart or order metadata and no import reaches.
+// A process in any other mode never writes a mark (the store refuses it too). At checkout it first
+// records that it saw the cart (an on_seen:cart:<id> row, written before it decides, on refusal and
+// admission alike, and only by a process whose mode is not "off"). A checkout mark never counts for
+// a cart a process with checks on has seen: processes in different modes (a rolling restart, a
+// stray off worker) can complete the same cart, and Medusa's default in-memory lock does not
+// serialize completions across processes, so the mark cannot tell which completion placed the
+// order. Such an order stays held (and alerted) instead. The order.placed subscriber writes no mark:
+// the worker that consumes the event is not always the process that placed the order. Marks and
+// on_seen rows live in the plugin's own table (navexa_agecheck_setting), which no core route, no
+// cart or order metadata and no import reaches; the generic setting writer refuses their prefixes.
 // A missing mark (a crash, a host without the validate hook, an order created around every
 // workflow) leaves the order guarded, as in 0.1.0. The release sweep then raises one agecheck.alert
 // per such order, and the admin order panel asks staff to press Retry clearance.
@@ -25,7 +29,7 @@ export type OffMarkSource = "checkout" | "draft_order"
 export type OffMark = {
   v: 1
   mode: "off"
-  /** The writing process's boot id: random per process start. */
+  /** The writing process's boot id: random per process start. Informational (support); no rule reads it. */
   boot_id: string
   /** When that process handled the order (ISO 8601, its own clock). */
   at: string
@@ -36,8 +40,19 @@ export type OffMark = {
   order_id?: string
 }
 
-/** The marks stored for an order and for the cart it was placed from, as read (validOffMark checks them). */
-export type OffMarks = { order?: unknown; cart?: unknown }
+/** What an on_seen:cart:<id> row holds: which process with checks on saw the cart, and when. Only its presence counts. */
+export type OnSeen = {
+  v: 1
+  mode: "pre-payment" | "after-payment"
+  boot_id: string
+  at: string
+}
+
+/**
+ * The marks stored for an order and for the cart it was placed from, and the cart's on_seen row,
+ * as read (validOffMark checks them).
+ */
+export type OffMarks = { order?: unknown; cart?: unknown; cartSeenOn?: unknown }
 
 /** Keys of the mark rows in the plugin's settings table (the generic setting writer refuses the prefix). */
 export const OFF_MARK_PREFIX = "placed_while_off:"
@@ -46,16 +61,42 @@ export const OFF_MARK_KEY = {
   cart: (cartId: string) => `${OFF_MARK_PREFIX}cart:${cartId}`,
 } as const
 
-/** This process's boot id, carried by every mark it writes. */
+/** Keys of the rows a process with checks on writes for each cart it checks at completion. */
+export const ON_SEEN_PREFIX = "on_seen:"
+export const ON_SEEN_KEY = {
+  cart: (cartId: string) => `${ON_SEEN_PREFIX}cart:${cartId}`,
+} as const
+
+/** Keys of the release sweep's record of the untracked orders it alerted (jobs.ts), one row per order. */
+export const UNTRACKED_ALERTED_PREFIX = "untracked_alerted:"
+export const UNTRACKED_ALERTED_KEY = (orderId: string) => `${UNTRACKED_ALERTED_PREFIX}${orderId}`
+
+/**
+ * Settings only the plugin's own stores write, each with who writes it. The generic setting writer
+ * (deps.settings.set) refuses these prefixes in every mode.
+ */
+export const RESERVED_SETTING_PREFIXES: ReadonlyArray<readonly [prefix: string, writer: string]> = [
+  [OFF_MARK_PREFIX, 'a process with mode "off"'],
+  [ON_SEEN_PREFIX, 'a process with checks on (mode "pre-payment" or "after-payment")'],
+  [UNTRACKED_ALERTED_PREFIX, "the release sweep"],
+]
+
+/** The error the generic setting writer throws for a reserved key, or null when the key is free. */
+export function reservedSettingError(key: string): Error | null {
+  const hit = RESERVED_SETTING_PREFIXES.find(([prefix]) => key.startsWith(prefix))
+  return hit ? new Error(`agecheck: ${hit[0]}* settings are written only by ${hit[1]}`) : null
+}
+
+/** This process's boot id, carried by every mark and on_seen row it writes. */
 export const BOOT_ID: string = randomUUID()
 
 /**
- * A checkout mark counts only for an order created this long around it: the validate hook runs a
- * moment before the same completion creates the order, and both times come from that process's
- * clock (Medusa sets created_at in the process). A mark outside the window is refused (the order
- * stays guarded), never accepted.
+ * A checkout mark counts only for an order created at most this long after it, and never for one
+ * created before it: the validate hook runs a moment before the same completion creates the order,
+ * and both times come from that process's clock (Medusa sets created_at in the process). A mark
+ * outside the window is refused (the order stays guarded), never accepted.
  */
-export const CHECKOUT_MARK_WINDOW_MS = { before: 5 * 60e3, after: 10 * 60e3 } as const
+export const CHECKOUT_MARK_WINDOW_MS = 10 * 60e3
 
 const SOURCES: ReadonlySet<unknown> = new Set<OffMarkSource>(["checkout", "draft_order"])
 const present = (v: unknown): v is string => typeof v === "string" && v !== ""
@@ -63,6 +104,10 @@ const time = (v: unknown): number => (typeof v === "string" || v instanceof Date
 
 export function newOffMark(source: OffMarkSource, ids: { cart_id?: string; order_id?: string }, now: Date = new Date()): OffMark {
   return { v: 1, mode: "off", boot_id: BOOT_ID, at: now.toISOString(), source, ...ids }
+}
+
+export function newOnSeen(mode: OnSeen["mode"], now: Date = new Date()): OnSeen {
+  return { v: 1, mode, boot_id: BOOT_ID, at: now.toISOString() }
 }
 
 /** A stored value parsed as a mark, or null when it is not one. */
@@ -85,8 +130,10 @@ export function parseOffMark(raw: unknown): OffMark | null {
 
 /**
  * Whether the marks show an off process placed this order: a draft_order mark naming the order, or
- * a checkout mark naming the order's cart, written within CHECKOUT_MARK_WINDOW_MS of the order's
- * creation. Anything else, including a missing or malformed mark, is no mark.
+ * a checkout mark naming the order's cart, written at most CHECKOUT_MARK_WINDOW_MS before the
+ * order's creation (never after it), for a cart no process with checks on has seen (any on_seen
+ * row, whatever it holds, voids the cart's mark). Anything else, including a missing or malformed
+ * mark, is no mark.
  */
 export function validOffMark(
   marks: OffMarks | null | undefined,
@@ -97,10 +144,11 @@ export function validOffMark(
   if (order && present(subject.id) && order.order_id === subject.id) return true
   const cart = parseOffMark(marks.cart)
   if (!cart || cart.source !== "checkout" || !present(subject.cart_id) || cart.cart_id !== subject.cart_id) return false
+  if (marks.cartSeenOn !== undefined && marks.cartSeenOn !== null) return false
   const created = time(subject.created_at)
   const at = time(cart.at)
   if (Number.isNaN(created)) return false
-  return created >= at - CHECKOUT_MARK_WINDOW_MS.before && created <= at + CHECKOUT_MARK_WINDOW_MS.after
+  return created >= at && created <= at + CHECKOUT_MARK_WINDOW_MS
 }
 
 type Logger = { warn: (m: string) => void }
@@ -121,10 +169,14 @@ export async function markCheckoutPlacedWhileOff(deps: AgeCheckDeps, cartId: str
   }
 }
 
-/** The validate hook in any other mode: drops a mark an off process left on the cart. Throws on a store error. */
-export async function clearCheckoutOffMark(deps: AgeCheckDeps, cartId: string): Promise<void> {
-  if (deps.options.mode === "off" || !deps.offMarks || !present(cartId)) return
-  await deps.offMarks.clearCart(cartId)
+/**
+ * The validate hook in any other mode, before it decides: records that a process with checks on saw
+ * the cart, so no off mark on it ever exempts an order (validOffMark). Throws on a store error.
+ */
+export async function recordCartSeenOn(deps: AgeCheckDeps, cartId: string, now?: Date): Promise<void> {
+  const mode = deps.options.mode
+  if (mode === "off" || !deps.offMarks || !present(cartId)) return
+  await deps.offMarks.markCartSeenOn(cartId, newOnSeen(mode, now))
 }
 
 /** A draft this process converted in mode off (the convert-to-order route answered 2xx). */
