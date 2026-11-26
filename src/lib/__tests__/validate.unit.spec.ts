@@ -110,7 +110,10 @@ describe("decideCheckout", () => {
 
 describe("agecheckValidateCompleteCart (the hook handler)", () => {
   function hookEnv(state: "passed" | "failed" = "passed") {
-    const t = setup(state)
+    // The hook reads the real clock (no `now` to inject): a pass decided an hour ago, not on a fixed
+    // date, or the 24-hour freshness rule refuses it once that date is a day old.
+    const hourAgo = new Date(Date.now() - 3600e3)
+    const t = setup(state, { rows: [row({ passed_at: hourAgo })], v: { decidedAt: hourAgo.toISOString() } })
     const env = fakeContainer()
     env.registry.navexa_agecheck = { deps: () => t.deps }
     return { ...t, ...env }
