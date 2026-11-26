@@ -42,14 +42,20 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # With the dashboard's own React and @medusajs/ui: 2.23 moved the admin to React 19, and
+      # @medusajs/medusa's react-dom peer makes the install fail (ERESOLVE) against the pinned 18.
       - name: Medusa ${{ matrix.medusa }}
         if: matrix.medusa != '2.22.2'
         run: |
+          REACT=$(npm view @medusajs/dashboard@${{ matrix.medusa }} dependencies.react)
+          UI=$(npm view @medusajs/dashboard@${{ matrix.medusa }} 'dependencies[@medusajs/ui]')
+          MAJOR=$(echo "$REACT" | sed -E 's/^[^0-9]*([0-9]+).*/\1/')
           npm install --no-save \
             @medusajs/admin-sdk@${{ matrix.medusa }} @medusajs/cli@${{ matrix.medusa }} \
             @medusajs/framework@${{ matrix.medusa }} @medusajs/medusa@${{ matrix.medusa }} \
             @medusajs/test-utils@${{ matrix.medusa }} @medusajs/icons@${{ matrix.medusa }} \
-            @medusajs/js-sdk@${{ matrix.medusa }}
+            @medusajs/js-sdk@${{ matrix.medusa }} \
+            "react@$REACT" "react-dom@$REACT" "@medusajs/ui@$UI" "@types/react@$MAJOR" "@types/react-dom@$MAJOR"
       - run: npm run typecheck
       - run: npm run test:unit
       - run: npm run test:mock

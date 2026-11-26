@@ -13,7 +13,7 @@ The server decides. An order ships only when AgeCheck's `GetClearance` answers C
 The modal and the emailed link only guide the shopper.
 
 Status: 0.1.0, not on npm yet. Install it from the GitHub release tarball until the package is
-published. Requires Medusa `^2.22.0` (tested on 2.22.2) and Node 20 or newer.
+published. Requires Medusa `^2.22.0` (tested on 2.22.2, and on 2.23.0 with its React 19 admin) and Node 20 or newer.
 
 ## Contents
 
