@@ -322,6 +322,7 @@ test("embed mode: the shared hosted page in a frame for allowed origins, its dec
   const html = await page.text()
   assert.match(html, /data-embed="1"/)
   assert.match(html, /data-target-origin="http:\/\/localhost:8888"/, "posts to the allowed parent origin")
+  assert.ok(html.includes(`data-verification-id="${verification.id}"`), "its messages carry this verification's id")
   assert.match(html, /id="mock-handoff"/, "Continue on this device")
 
   const first = await fetch(embedUrl)

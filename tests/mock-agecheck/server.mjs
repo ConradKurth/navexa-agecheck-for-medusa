@@ -94,8 +94,8 @@
 //                               ready|resize|decided|close_requested} to parent_origin (or the return URL's origin)
 //                               when allowed; a decision renders a done view in the frame, never the return URL;
 //                               "Continue on this device" opens the plain page. Bridge: the first embed GET of a
-//                               session token gets an engine session whose status IS this verification's (reads
-//                               and writes go to it, so a Pass in the frame decides it here: doc_only, or
+//                               session token gets an engine session whose id and status ARE this verification's
+//                               (status reads and writes go to it, so a Pass in the frame decides it here: doc_only, or
 //                               data_verified for a data-match AWAITING_IDENTITY answer); the frame's POST back to
 //                               its own URL and the engine's own page and status requests go to the engine. config embed:
 //                               "serve" (default), "refuse" (frame-ancestors 'none') or "silent" (no messages).
@@ -935,6 +935,8 @@ export function createMockAgeCheck({ jsDir = process.env.MOCK_AGECHECK_JS_DIR } 
     if (!link) {
       const session = engine.start(`http://${req.headers.host}`, claims.ru || "")
       const shadow = engine.state.verifications.get(session.verificationId)
+      // The page posts its verification's id (verification_id, as the engine does): this one's.
+      shadow.id = v.id
       Object.defineProperty(shadow, "status", {
         enumerable: true,
         get: () => v.status,
