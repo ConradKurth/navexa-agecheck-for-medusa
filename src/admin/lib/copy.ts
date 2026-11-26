@@ -43,8 +43,39 @@ export const LINK: Record<string, string> = {
   not_eligible: "Not sent: a check the shopper started at checkout is never emailed.",
 }
 
+/** Shown instead of the Resend button while AgeCheck sends no emails for the store (links_off, unavailable). */
+export const LINK_ASKS_AGAIN =
+  "Nothing to resend: the plugin asks AgeCheck again on its own while it re-checks this order."
+
 export const STAFF_ORDER_WARNING =
   "Not age-verified: staff-created order, and the plugin is set to exempt staff orders (staffOrders: \"exempt\"). Confirm the buyer's age before fulfilling."
+
+/** Settings → AgeCheck: the option rows' labels (capitalised like the rows above them), by status.settings key. */
+export const SETTING_LABELS: Record<string, string> = {
+  exempt_sales_channel_ids: "Exempt sales channels",
+  exempt_metadata: "Exempt metadata rules",
+  staff_orders: "Staff orders",
+  exempt_pickup: "Exempt pickup orders",
+  denied_orders: "Denied orders",
+  hold_capture: "Hold payment capture",
+  email_links: "Email verification links",
+  emit_order_updated: "Emit order.updated",
+  allow_test_key: "Allow test keys",
+  allow_test_release: "Release on test clearances",
+}
+
+/** A label for a settings key without one: "some_key" -> "Some key". */
+export const settingLabel = (key: string) => SETTING_LABELS[key] ?? (key.charAt(0).toUpperCase() + key.slice(1)).replace(/_/g, " ")
+
+/** A settings value as the page shows it: yes/no for booleans, "none" for an empty list. */
+export const settingValue = (v: unknown): string =>
+  typeof v === "boolean"
+    ? v
+      ? "yes"
+      : "no"
+    : Array.isArray(v)
+      ? v.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(", ") || "none"
+      : String(v)
 
 export const PROBLEMS: Record<string, string> = {
   start_key_missing: "The start API key is not set (startApiKey).",

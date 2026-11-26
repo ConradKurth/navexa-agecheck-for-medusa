@@ -1,7 +1,7 @@
 import { defineWidgetConfig } from "@medusajs/admin-sdk"
 import { Alert, Button, Container, Heading, StatusBadge, Text } from "@medusajs/ui"
 import { useEffect, useState, type ReactNode } from "react"
-import { LINK, REASON, STAFF_ORDER_WARNING, STATUS } from "../lib/copy"
+import { LINK, LINK_ASKS_AGAIN, REASON, STAFF_ORDER_WARNING, STATUS } from "../lib/copy"
 import { errorBody, sdk } from "../lib/sdk"
 
 type AgeCheckSummary = {
@@ -18,7 +18,7 @@ type AgeCheckSummary = {
   sweep_expired_at: string | null
   shipped_uncleared_at: string | null
   denial: string | null
-  link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean }
+  link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean; asks_again?: boolean }
   retry: { allowed: boolean; refusal: string | null }
 }
 
@@ -128,6 +128,7 @@ const OrderAgeCheckWidget = ({ data }: { data: { id?: string; order?: { id: stri
           </Line>
         )}
         {summary.link.state && <Line label="Email link">{LINK[summary.link.state] ?? summary.link.state}</Line>}
+        {summary.link.asks_again && <Text size="small" className="text-ui-fg-subtle">{LINK_ASKS_AGAIN}</Text>}
         {summary.link.expires_at && summary.link.state === "sent" && <Line label="Link works until">{when(summary.link.expires_at)}</Line>}
         {summary.hold_stale_at && summary.status !== "cleared" && <Line label="Waiting too long since">{when(summary.hold_stale_at)}</Line>}
         {summary.sweep_expired_at && summary.status !== "cleared" && (

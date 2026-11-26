@@ -65,6 +65,21 @@ describe("agecheckSummary", () => {
     })
   })
 
+  it("hides Resend while AgeCheck sends no emails and the plugin still asks again on its own", () => {
+    const guarded = { guarded: true as const, tracked: true, staffOrder: false }
+    const held = (extra: Record<string, unknown>) => ({ metadata: { agecheck_status: "held", agecheck_verification_id: "acv_1", agecheck_bound_by: "order", ...extra } })
+    const link = (extra: Record<string, unknown>, canResend = true) => agecheckSummary(held(extra), guarded, { mode: "pre-payment" }, canResend)!.link
+    expect(link({ agecheck_link_state: "sent" })).toMatchObject({ can_resend: true, asks_again: false })
+    expect(link({ agecheck_link_state: "no_display_name" })).toMatchObject({ can_resend: true, asks_again: false })
+    expect(link({})).toMatchObject({ can_resend: true, asks_again: false })
+    for (const state of ["links_off", "unavailable"]) {
+      expect(link({ agecheck_link_state: state })).toMatchObject({ state, can_resend: false, asks_again: true })
+      // Once the sweep stops re-checking the order, staff's resend is the only way left.
+      expect(link({ agecheck_link_state: state, agecheck_sweep_expired_at: "2026-11-01T00:00:00Z" })).toMatchObject({ can_resend: true, asks_again: false })
+      expect(link({ agecheck_link_state: state }, false)).toMatchObject({ can_resend: false, asks_again: false })
+    }
+  })
+
   it("flags a staff order the merchant exempted, never another", () => {
     expect(unverifiedStaffOrder({ metadata: {}, cart: null }, { guarded: false, reason: "staff_order_exempt" })).toBe(true)
     expect(unverifiedStaffOrder({ metadata: {}, cart: { id: "c" } }, { guarded: false, reason: "staff_order_exempt" })).toBe(false)

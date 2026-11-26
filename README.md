@@ -310,7 +310,9 @@ dashboard (members only, recorded in the audit log); then press **Retry clearanc
   emailed link's state and when it expires. It has two buttons. **Retry clearance** appears for an
   order held for review: a changed address, a refused request, test mode. **Resend verification
   email** appears for an after-payment check; it sends a new link, and the old one stops working.
-  For staff orders the merchant set to `exempt`, the panel shows a warning.
+  While AgeCheck is not sending verification emails for the store, the button is hidden: the
+  plugin asks again on its own while it re-checks the order. For staff orders the merchant set to
+  `exempt`, the panel shows a warning.
 - **Settings → AgeCheck** is a read-only status page (see above).
 - Routes: `GET /admin/orders/:id/agecheck`, `POST /admin/orders/:id/agecheck/retry`,
   `POST /admin/orders/:id/agecheck/send-link`, `GET /admin/agecheck/status`.

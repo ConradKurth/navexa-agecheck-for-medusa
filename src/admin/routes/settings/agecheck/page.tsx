@@ -1,7 +1,7 @@
 import { defineRouteConfig } from "@medusajs/admin-sdk"
 import { Alert, Badge, Button, Container, Heading, Text } from "@medusajs/ui"
 import { useEffect, useState, type ReactNode } from "react"
-import { PROBLEMS } from "../../../lib/copy"
+import { PROBLEMS, settingLabel, settingValue } from "../../../lib/copy"
 import { errorBody, sdk } from "../../../lib/sdk"
 
 type KeyInfo = {
@@ -117,8 +117,8 @@ const AgeCheckSettingsPage = () => {
             </Row>
             <Row label="Installed">{status.installed_at ? new Date(status.installed_at).toLocaleString() : "unknown"}</Row>
             {Object.entries(status.settings).map(([k, v]) => (
-              <Row key={k} label={k.replace(/_/g, " ")}>
-                {Array.isArray(v) ? v.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(", ") || "none" : String(v)}
+              <Row key={k} label={settingLabel(k)}>
+                {settingValue(v)}
               </Row>
             ))}
           </div>

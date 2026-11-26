@@ -34,6 +34,11 @@ export const LINK_LIMITED = "limited"
 
 /** States about the whole store, remembered for BLOCK_TTL_MS. */
 export const BLOCKING_STATES: ReadonlySet<string> = new Set(["links_off", "no_display_name", "unavailable"])
+/**
+ * Store-wide states in which AgeCheck emails nobody: a staff resend would only get the same answer,
+ * and the release runs ask again on their own once the hour's block lapses (the admin hides Resend).
+ */
+export const NOT_SENDING_STATES: ReadonlySet<string> = new Set(["links_off", "unavailable"])
 /** States after which a release run never asks again for that verification (staff may still resend). */
 export const FINAL_STATES: ReadonlySet<string> = new Set(["sent", "not_queued", "no_email", "not_allowed", "refused", "not_eligible"])
 export const BLOCK_TTL_MS = 60 * 60 * 1000

@@ -1,5 +1,6 @@
 // The admin's read of an order's AgeCheck state (port of Zavro summary.ts, shadow track removed):
 // ids, statuses, reasons and timestamps only; never the clearance or link key.
+import { NOT_SENDING_STATES } from "./links"
 import type { ResolvedOptions } from "./options"
 import { isAgeCheckCleared } from "./order-metadata"
 import { retryStateRefusal, type AgeCheckRetryRefusal } from "./release"
@@ -22,7 +23,12 @@ export type AgeCheckSummary = {
   sweep_expired_at: string | null
   shipped_uncleared_at: string | null
   denial: string | null
-  link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean }
+  /**
+   * can_resend: staff may have AgeCheck email a new link. asks_again: AgeCheck is not sending emails
+   * for the store yet (NOT_SENDING_STATES) and the plugin still re-checks the order, so it asks again
+   * on its own; Resend is then hidden (it would only get the same answer).
+   */
+  link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean; asks_again: boolean }
   retry: { allowed: boolean; refusal: AgeCheckRetryRefusal | null }
 }
 
@@ -39,6 +45,8 @@ export function agecheckSummary(
   if (!requirement.guarded && !touched) return null
   const refusal = requirement.guarded ? retryStateRefusal(order) : "not_guarded"
   const status = str(m[KEYS.status])
+  const linkState = str(m[KEYS.linkState])
+  const asksAgain = canResend && linkState !== null && NOT_SENDING_STATES.has(linkState) && !str(m[KEYS.sweepExpiredAt])
   return {
     mode: options.mode,
     guarded: requirement.guarded,
@@ -55,7 +63,13 @@ export function agecheckSummary(
     sweep_expired_at: str(m[KEYS.sweepExpiredAt]),
     shipped_uncleared_at: str(m[KEYS.shippedUnclearedAt]),
     denial: str(m[KEYS.denial]),
-    link: { state: str(m[KEYS.linkState]), expires_at: str(m[KEYS.linkExpiresAt]), sent_at: str(m[KEYS.linkSentAt]), can_resend: canResend },
+    link: {
+      state: linkState,
+      expires_at: str(m[KEYS.linkExpiresAt]),
+      sent_at: str(m[KEYS.linkSentAt]),
+      can_resend: canResend && !asksAgain,
+      asks_again: asksAgain,
+    },
     retry: { allowed: refusal === null, refusal },
   }
 }
