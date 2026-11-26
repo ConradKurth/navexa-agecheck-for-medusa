@@ -57,7 +57,8 @@ medusaIntegrationTestRunner({
 
       const meta = await waitFor(
         () => orderMetadata(container, orderId),
-        (m) => m.agecheck_link_state === "sent"
+        // The link is sent before GetClearance records pending, in the same run.
+        (m) => m.agecheck_link_state === "sent" && m.agecheck_status === "pending"
       )
       expect(meta).toMatchObject({ agecheck_status: "pending", agecheck_bound_by: "order", agecheck_verification_id: expect.stringMatching(/^acv_/) })
       const vid = meta.agecheck_verification_id
