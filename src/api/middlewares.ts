@@ -1,5 +1,5 @@
 import { defineMiddlewares } from "@medusajs/framework/http"
-import { adminOrderUpdateGuard, fulfilmentGuard, storeCartGuard, workflowRunGuard } from "../lib/guards"
+import { adminDraftOrderGuard, adminOrderUpdateGuard, fulfilmentGuard, storeCartGuard, workflowRunGuard } from "../lib/guards"
 
 // Plugin middleware composes with core and host middleware (Medusa scans every source dir and
 // concatenates their middlewares), and a matcher with methods is an exact Express route, so each
@@ -13,6 +13,9 @@ export default defineMiddlewares({
 
     // A held order's ship-to is locked and its agecheck_* keys are the plugin's alone.
     { matcher: "/admin/orders/:id", methods: ["POST"], middlewares: [adminOrderUpdateGuard] },
+    // A draft's metadata becomes the order's on convert-to-order, so drafts never carry agecheck_* keys.
+    { matcher: "/admin/draft-orders", methods: ["POST"], middlewares: [adminDraftOrderGuard] },
+    { matcher: "/admin/draft-orders/:id", methods: ["POST"], middlewares: [adminDraftOrderGuard] },
 
     // The fulfilment block: 409 agecheck_held unless the order is exempt or cleared.
     { matcher: "/admin/orders/:id/fulfillments", methods: ["POST"], middlewares: [fulfilmentGuard] },

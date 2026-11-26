@@ -15,6 +15,7 @@ import {
   retryClearance,
   retryStateRefusal,
 } from "../release"
+import { foreignAgeCheckKeys, isAgeCheckCleared } from "../order-metadata"
 import { checkoutOrder, fakeAgeCheck, fakeContainer, fakeDeps, SHIP_TO, SHIPPING } from "./fake-agecheck"
 
 // Ported from Zavro's release.unit.spec.ts and extended: release records AgeCheck's answer in order
@@ -58,7 +59,7 @@ describe("releaseIfCleared", () => {
   })
 
   it("on an already cleared order never calls GetClearance", async () => {
-    const t = boundOrder("passed", { agecheck_status: "cleared" }, { emitOrderUpdated: true })
+    const t = boundOrder("passed", { agecheck_status: "cleared", agecheck_cleared_at: "2026-11-25T11:30:00.000Z" }, { emitOrderUpdated: true })
     expect(await releaseIfCleared(t.container, "order_01", "webhook:evt_1", t.opts)).toBe("already_cleared")
     expect(t.client.getClearance).not.toHaveBeenCalled()
     expect(t.writes).toEqual([])
@@ -399,12 +400,95 @@ describe("retryClearance", () => {
 
   it("retryStateRefusal", () => {
     expect(retryStateRefusal({ status: "canceled", metadata: {} })).toBe("order_canceled")
-    expect(retryStateRefusal({ metadata: { agecheck_status: "cleared" } })).toBe("cleared")
+    expect(retryStateRefusal({ metadata: { agecheck_status: "cleared", agecheck_verification_id: "acv_1", agecheck_cleared_at: "x" } })).toBe("cleared")
+    // A bare "cleared" AgeCheck never recorded retries (the run drops it first).
+    expect(retryStateRefusal({ metadata: { agecheck_status: "cleared" } })).toBeNull()
     expect(retryStateRefusal({ metadata: {} })).toBeNull()
     expect(retryStateRefusal({ metadata: { agecheck_status: "held", agecheck_reason: "no_ship_to" } })).toBeNull()
     expect(retryStateRefusal({ metadata: { agecheck_status: "held", agecheck_sweep_expired_at: "x" } })).toBeNull()
     expect(retryStateRefusal({ metadata: { agecheck_status: "pending" } })).toBe("not_retryable")
     expect(retryStateRefusal({ metadata: { agecheck_status: "denied", agecheck_reason: "not_verified" } })).toBe("not_retryable")
+  })
+})
+
+describe("foreign state (design 5.2 step 5, Woo Binding::forget_foreign)", () => {
+  it("a bare agecheck_status cleared AgeCheck never wrote (a converted draft) is dropped, and the order is checked", async () => {
+    const ac = fakeAgeCheck()
+    const env = fakeContainer([checkoutOrder({}, { metadata: { agecheck_status: "cleared", note: "phone order" }, cart: null })])
+    const { deps } = fakeDeps(ac.client)
+    expect(await attachAndRelease(env.container, "order_01", "placed", { deps, now: NOW })).toBe("pending")
+    expect(ac.client.createVerification).toHaveBeenCalledTimes(1)
+    expect(ac.client.getClearance).toHaveBeenCalledTimes(1)
+    expect(env.writes[0].metadata).toEqual({ agecheck_status: "" })
+    expect(env.db.get("order_01")!.metadata).toMatchObject({ agecheck_status: "pending", agecheck_bound_by: "order", note: "phone order" })
+    expect(env.alerts().find((a) => a.reason === "foreign_state")).toMatchObject({ level: "warning", order_id: "order_01", extra: { keys: ["agecheck_status"] } })
+  })
+
+  it("a forged cleared state with cleared_at but no bound verification is dropped too", async () => {
+    const ac = fakeAgeCheck()
+    const forged = { agecheck_status: "cleared", agecheck_cleared_at: "2026-11-25T11:00:00Z", agecheck_attached_at: "x", agecheck_clearance_key: "clr:other" }
+    const env = fakeContainer([checkoutOrder({}, { metadata: forged, cart: null })])
+    const { deps } = fakeDeps(ac.client)
+    expect(await attachAndRelease(env.container, "order_01", "placed", { deps, now: NOW })).toBe("pending")
+    expect(env.writes[0].metadata).toEqual({ agecheck_attached_at: "", agecheck_cleared_at: "", agecheck_clearance_key: "", agecheck_status: "" })
+    expect(ac.client.getClearance.mock.calls[0][0].idempotencyKey).not.toBe("clr:other")
+  })
+
+  it("a bound order whose cleared lacks agecheck_cleared_at is asked again (GetClearance decides)", async () => {
+    const t = boundOrder("passed", { agecheck_status: "cleared" })
+    expect(await releaseIfCleared(t.container, "order_01", "webhook", t.opts)).toBe("cleared")
+    expect(t.client.getClearance).toHaveBeenCalledTimes(1)
+    expect(t.meta()).toMatchObject({ agecheck_status: "cleared", agecheck_cleared_at: "2026-11-25T12:00:00.000Z" })
+  })
+
+  it("an exempt order whose only agecheck key was foreign is skipped once it is dropped", async () => {
+    const ac = fakeAgeCheck()
+    const env = fakeContainer([checkoutOrder({}, { metadata: { agecheck_status: "cleared" }, cart: null })])
+    const { deps } = fakeDeps(ac.client, { options: { staffOrders: "exempt" } })
+    expect(await attachAndRelease(env.container, "order_01", "placed", { deps, now: NOW })).toBe("skipped")
+    expect(env.db.get("order_01")!.metadata).toEqual({})
+    expect(ac.client.createVerification).not.toHaveBeenCalled()
+  })
+
+  it("foreignAgeCheckKeys keeps what a run records before binding and every key of a bound order", () => {
+    // The checkout stamp and the plugin's pre-binding state (create_rejected rotates the create key).
+    expect(foreignAgeCheckKeys({ agecheck_status: "held" })).toEqual([])
+    expect(
+      foreignAgeCheckKeys({
+        agecheck_status: "held",
+        agecheck_reason: "create_rejected",
+        agecheck_create_attempt: "1",
+        agecheck_retried_by: "user_1",
+        agecheck_retried_at: "x",
+        agecheck_sweep_expired_at: "x",
+        agecheck_shipment_reported_at: "x",
+        agecheck_shipped_uncleared_at: "x",
+      })
+    ).toEqual([])
+    expect(foreignAgeCheckKeys({ agecheck_status: "denied", agecheck_reason: "not_us" })).toEqual([])
+    // Unbound: only a bound order can be pending, cleared, attached, linked or carry a clearance key.
+    expect(foreignAgeCheckKeys({ agecheck_status: "pending", agecheck_bound_by: "checkout", agecheck_link_state: "sent", agecheck_denial: "canceled" })).toEqual([
+      "agecheck_bound_by",
+      "agecheck_denial",
+      "agecheck_link_state",
+      "agecheck_status",
+    ])
+    // Names the plugin never reads (Zavro's shadow keys) are left alone; empty values are no state.
+    expect(foreignAgeCheckKeys({ agecheck_shadow_status: "x", agecheck_cleared_at: "" })).toEqual([])
+    // Bound: everything stands, except a status the plugin never writes.
+    const bound = { agecheck_verification_id: "acv_1", agecheck_attached_at: "x", agecheck_clearance_key: "k", agecheck_bound_by: "checkout" }
+    for (const status of ["held", "pending", "denied"]) expect(foreignAgeCheckKeys({ ...bound, agecheck_status: status })).toEqual([])
+    expect(foreignAgeCheckKeys({ ...bound, agecheck_status: "cleared", agecheck_cleared_at: "x" })).toEqual([])
+    expect(foreignAgeCheckKeys({ ...bound, agecheck_status: "cleared" })).toEqual(["agecheck_status"])
+    expect(foreignAgeCheckKeys({ ...bound, agecheck_status: "approved" })).toEqual(["agecheck_status"])
+  })
+
+  it("isAgeCheckCleared needs the status, the bound verification and agecheck_cleared_at", () => {
+    expect(isAgeCheckCleared({ agecheck_status: "cleared", agecheck_verification_id: "acv_1", agecheck_cleared_at: "x" })).toBe(true)
+    expect(isAgeCheckCleared({ agecheck_status: "cleared", agecheck_verification_id: "acv_1" })).toBe(false)
+    expect(isAgeCheckCleared({ agecheck_status: "cleared", agecheck_cleared_at: "x" })).toBe(false)
+    expect(isAgeCheckCleared({ agecheck_status: "pending", agecheck_verification_id: "acv_1", agecheck_cleared_at: "x" })).toBe(false)
+    expect(isAgeCheckCleared(null)).toBe(false)
   })
 })
 
@@ -420,7 +504,7 @@ describe("hold-stale, sweep-expired and the lock", () => {
     const t = boundOrder("doc_pending")
     expect(await markSweepExpired(t.container, "order_01", NOW(), 30)).toBe(true)
     expect(await markSweepExpired(t.container, "order_01", NOW(), 30)).toBe(false)
-    const u = boundOrder("passed", { agecheck_status: "cleared" })
+    const u = boundOrder("passed", { agecheck_status: "cleared", agecheck_cleared_at: "2026-11-25T11:30:00.000Z" })
     expect(await markSweepExpired(u.container, "order_01", NOW(), 30)).toBe(false)
   })
 

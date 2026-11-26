@@ -127,12 +127,40 @@ export async function adminOrderUpdateGuard(req: MedusaRequest, res: MedusaRespo
   }
   const changed = agecheckMetadataChanges(order.metadata, metadata)
   if (changed.length) {
-    return refuse(res, 409, {
-      code: "agecheck_metadata_locked",
-      message: `Only AgeCheck can change ${changed.join(", ")}: these keys decide whether a held order ships. Use the Age verification panel on the order to retry.`,
-      keys: changed,
-    })
+    return refuseMetadataLock(res, changed, " Use the Age verification panel on the order to retry.")
   }
+  next()
+}
+
+function refuseMetadataLock(res: MedusaResponse, changed: string[], hint = ""): void {
+  refuse(res, 409, {
+    code: "agecheck_metadata_locked",
+    message: `Only AgeCheck can change ${changed.join(", ")}: these keys decide whether a held order ships.${hint}`,
+    keys: changed,
+  })
+}
+
+/**
+ * POST /admin/draft-orders and POST /admin/draft-orders/:id: both take order-level metadata, and
+ * converting a draft keeps the same order row, so an agecheck_* key written on a draft would reach the
+ * placed order (agecheck_status "cleared" would ship it without AgeCheck). A draft carries none.
+ */
+export async function adminDraftOrderGuard(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction): Promise<void> {
+  const metadata = bodyOf(req).metadata
+  if (metadata === undefined) return next()
+  const draftId = (req.params as Record<string, string>)?.id
+  let current: Record<string, unknown> | null | undefined = {}
+  if (draftId) {
+    try {
+      const { data } = await query(req).graph({ entity: "order", fields: ["id", "metadata"], filters: { id: draftId } })
+      if (!data?.[0]) return next()
+      current = data[0].metadata
+    } catch {
+      return refuse(res, 503, { message: UNAVAILABLE })
+    }
+  }
+  const changed = agecheckMetadataChanges(current, metadata)
+  if (changed.length) return refuseMetadataLock(res, changed)
   next()
 }
 
@@ -165,9 +193,9 @@ async function orderIdFor(req: MedusaRequest): Promise<string | null> {
 
 /**
  * The fulfilment block: every admin route that creates a fulfilment or a shipment (and, with
- * holdCapture, captures a payment) answers 409 agecheck_held unless the order is exempt or
- * agecheck_status is exactly "cleared". The dashboard's Create fulfillment and Mark as shipped go
- * through these routes, and so does an OMS such as Navexa.
+ * holdCapture, captures a payment) answers 409 agecheck_held unless the order is exempt or AgeCheck
+ * cleared it (orderHoldState). The dashboard's Create fulfillment and Mark as shipped go through
+ * these routes, and so does an OMS such as Navexa.
  */
 export async function fulfilmentGuard(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction): Promise<void> {
   const path = req.baseUrl + req.path
@@ -199,6 +227,10 @@ export const DENIED_WORKFLOW_IDS = new Set([
   "create-shipment-workflow",
   "mark-fulfillment-as-delivered-workflow",
   "update-order-workflow",
+  // Order and draft metadata (adminDraftOrderGuard); a converted draft keeps its metadata.
+  "create-orders",
+  "update-draft-order",
+  "convert-draft-order",
 ])
 
 /** POST /admin/workflows-executions/:workflow_id/run: the generic runner never runs a guarded workflow. */

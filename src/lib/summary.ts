@@ -1,6 +1,7 @@
 // The admin's read of an order's AgeCheck state (port of Zavro summary.ts, shadow track removed):
 // ids, statuses, reasons and timestamps only; never the clearance or link key.
 import type { ResolvedOptions } from "./options"
+import { isAgeCheckCleared } from "./order-metadata"
 import { retryStateRefusal, type AgeCheckRetryRefusal } from "./release"
 import type { Requirement } from "./requirement"
 import { KEYS } from "./types"
@@ -37,11 +38,13 @@ export function agecheckSummary(
   const touched = Object.keys(m).some((k) => k.startsWith("agecheck_"))
   if (!requirement.guarded && !touched) return null
   const refusal = requirement.guarded ? retryStateRefusal(order) : "not_guarded"
+  const status = str(m[KEYS.status])
   return {
     mode: options.mode,
     guarded: requirement.guarded,
     exempt_reason: requirement.guarded ? null : requirement.reason,
-    status: str(m[KEYS.status]) ?? (requirement.guarded ? "held" : null),
+    // As the fulfilment block reads it: a bare "cleared" AgeCheck never recorded is held.
+    status: status === "cleared" && requirement.guarded && !isAgeCheckCleared(m) ? "held" : (status ?? (requirement.guarded ? "held" : null)),
     reason: str(m[KEYS.reason]),
     verification_id: str(m[KEYS.verificationId]),
     bound_by: str(m[KEYS.boundBy]),

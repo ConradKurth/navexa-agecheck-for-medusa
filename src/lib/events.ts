@@ -21,6 +21,7 @@ export type AgeCheckAlertReason =
   | "denied_cancel_failed"
   | "hold_stale"
   | "review"
+  | "foreign_state"
 
 export type AgeCheckAlert = {
   reason: AgeCheckAlertReason

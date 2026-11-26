@@ -1,4 +1,13 @@
-import { adminOrderUpdateGuard, agecheckMetadataChanges, DENIED_WORKFLOW_IDS, fulfilmentGuard, shipToChangeLocked, storeCartGuard, workflowRunGuard } from "../guards"
+import {
+  adminDraftOrderGuard,
+  adminOrderUpdateGuard,
+  agecheckMetadataChanges,
+  DENIED_WORKFLOW_IDS,
+  fulfilmentGuard,
+  shipToChangeLocked,
+  storeCartGuard,
+  workflowRunGuard,
+} from "../guards"
 import { checkoutCart, checkoutOrder, fakeAgeCheck, fakeContainer, fakeDeps, SHIPPING } from "./fake-agecheck"
 
 // The guards on core routes: metadata and address locks (ported from Zavro's admin-metadata-guard and
@@ -105,6 +114,43 @@ describe("adminOrderUpdateGuard", () => {
   })
 })
 
+describe("adminDraftOrderGuard", () => {
+  // A converted draft keeps its order row and metadata, so a key typed on a draft reaches the order.
+  const draft = checkoutOrder({}, { id: "order_draft", status: "draft", metadata: { note: "phone order" }, cart: null })
+
+  it("answers 409 to a draft created with any agecheck_* key, and lets other metadata through", async () => {
+    const e = env([draft])
+    const r = await call(adminDraftOrderGuard, e.container, "/admin/draft-orders", {}, { region_id: "reg_1", metadata: { agecheck_status: "cleared", note: "x" } })
+    expect(r.res.statusCode).toBe(409)
+    expect(r.res.body).toMatchObject({ code: "agecheck_metadata_locked", keys: ["agecheck_status"] })
+    const forged = { agecheck_status: "held", agecheck_verification_id: "acv_1", agecheck_cleared_at: "x" }
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders", {}, { metadata: forged })).res.body.keys).toEqual([
+      "agecheck_cleared_at",
+      "agecheck_status",
+      "agecheck_verification_id",
+    ])
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders", {}, { metadata: { note: "x" } })).passed).toBe(true)
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders", {}, { region_id: "reg_1" })).passed).toBe(true)
+    expect(e.graph).not.toHaveBeenCalled()
+  })
+
+  it("answers 409 to a draft update that writes an agecheck_* key, compared with the draft's own metadata", async () => {
+    const e = env([draft])
+    const r = await call(adminDraftOrderGuard, e.container, "/admin/draft-orders/order_draft", { id: "order_draft" }, { metadata: { agecheck_status: "cleared" } })
+    expect(r.res.statusCode).toBe(409)
+    expect(r.res.body).toMatchObject({ code: "agecheck_metadata_locked", keys: ["agecheck_status"] })
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders/order_draft", { id: "order_draft" }, { metadata: { note: "" } })).passed).toBe(true)
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders/order_draft", { id: "order_draft" }, { metadata: {} })).passed).toBe(true)
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders/order_draft", { id: "order_draft" }, { email: "a@b.co" })).passed).toBe(true)
+  })
+
+  it("fails closed when the draft can't be read", async () => {
+    const e = env([draft])
+    e.graph.mockRejectedValueOnce(new Error("db down"))
+    expect((await call(adminDraftOrderGuard, e.container, "/admin/draft-orders/order_draft", { id: "order_draft" }, { metadata: { a: 1 } })).res.statusCode).toBe(503)
+  })
+})
+
 describe("fulfilmentGuard (the fulfilment block)", () => {
   it.each([
     ["/admin/orders/order_01/fulfillments", { id: "order_01" }, {}],
@@ -121,7 +167,7 @@ describe("fulfilmentGuard (the fulfilment block)", () => {
   })
 
   it("allows a cleared order, an exempt one, and a fulfilment with no order", async () => {
-    const cleared = env([checkoutOrder({ agecheck_status: "cleared" })])
+    const cleared = env([checkoutOrder({ agecheck_status: "cleared", agecheck_verification_id: "acv_1", agecheck_cleared_at: "2026-11-25T12:00:00.000Z" })])
     expect((await call(fulfilmentGuard, cleared.container, "/admin/orders/order_01/fulfillments", { id: "order_01" })).passed).toBe(true)
     const exempt = env([checkoutOrder({}, { metadata: {}, sales_channel_id: "sc_wholesale" })], [], { exemptSalesChannelIds: ["sc_wholesale"] })
     expect((await call(fulfilmentGuard, exempt.container, "/admin/orders/order_01/fulfillments", { id: "order_01" })).passed).toBe(true)
@@ -142,6 +188,21 @@ describe("fulfilmentGuard (the fulfilment block)", () => {
     }
   })
 
+  it("a bare agecheck_status cleared (typed on a draft, imported) is held: AgeCheck writes it with the verification and cleared_at", async () => {
+    for (const metadata of [
+      { agecheck_status: "cleared" },
+      { agecheck_status: "cleared", agecheck_cleared_at: "2026-11-25T12:00:00.000Z" },
+      { agecheck_status: "cleared", agecheck_verification_id: "acv_1" },
+    ]) {
+      for (const over of [{}, { cart: null }]) {
+        const e = env([checkoutOrder(metadata, over)])
+        const r = await call(fulfilmentGuard, e.container, "/admin/orders/order_01/fulfillments", { id: "order_01" })
+        expect(r.res.statusCode).toBe(409)
+        expect(r.res.body).toMatchObject({ code: "agecheck_held", status: "held" })
+      }
+    }
+  })
+
   it("payment capture is held only with holdCapture", async () => {
     const off = env()
     expect((await call(fulfilmentGuard, off.container, "/admin/payments/pay_1/capture", { id: "pay_1" })).passed).toBe(true)
@@ -157,8 +218,9 @@ describe("fulfilmentGuard (the fulfilment block)", () => {
 })
 
 describe("workflowRunGuard", () => {
-  it("refuses the fulfilment, shipment and order-update workflows through the generic runner", async () => {
+  it("refuses the fulfilment, shipment, order and draft-order workflows through the generic runner", async () => {
     const e = env()
+    expect([...DENIED_WORKFLOW_IDS]).toEqual(expect.arrayContaining(["update-order-workflow", "create-orders", "update-draft-order", "convert-draft-order"]))
     for (const id of DENIED_WORKFLOW_IDS) {
       expect((await call(workflowRunGuard, e.container, `/admin/workflows-executions/${id}/run`, { workflow_id: id })).res.statusCode).toBe(409)
     }

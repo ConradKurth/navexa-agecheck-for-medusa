@@ -10,6 +10,9 @@ import { checkoutOrder, fakeAgeCheck, fakeContainer, fakeDeps, LIVE_INFO, SHIP_T
 // Links refusal mapping and the store-wide block, the summary and status page, shipment reporting,
 // and the two jobs (sweep SQL selection, report pacing and RESOURCE_EXHAUSTED stop).
 
+/** A cleared order's keys as the release run writes them. */
+const CLEARED = { agecheck_status: "cleared", agecheck_verification_id: "acv_1", agecheck_cleared_at: "2026-11-25T07:00:00.000Z" }
+
 describe("linkRefusal (port of the Woo EngineLinkSender::refusal)", () => {
   const err = (code: any, msg = "") => new AgeCheckError(code, msg, 400, "SendVerificationLink", msg)
   it.each([
@@ -51,6 +54,15 @@ describe("agecheckSummary", () => {
   it("is null for an exempt order AgeCheck never touched; reports a guarded order without keys as held", () => {
     expect(agecheckSummary({ metadata: {} }, { guarded: false, reason: "exempt_channel" }, { mode: "pre-payment" }, false)).toBeNull()
     expect(agecheckSummary({ metadata: {} }, { guarded: true, tracked: false, staffOrder: true }, { mode: "pre-payment" }, false)!.status).toBe("held")
+  })
+
+  it("reads a cleared order as the fulfilment block does: a bare cleared AgeCheck never recorded is held and retryable", () => {
+    const guarded = { guarded: true as const, tracked: true, staffOrder: false }
+    expect(agecheckSummary({ metadata: CLEARED }, guarded, { mode: "pre-payment" }, false)).toMatchObject({ status: "cleared", retry: { allowed: false, refusal: "cleared" } })
+    expect(agecheckSummary({ metadata: { agecheck_status: "cleared" } }, guarded, { mode: "pre-payment" }, false)).toMatchObject({
+      status: "held",
+      retry: { allowed: true, refusal: null },
+    })
   })
 
   it("flags a staff order the merchant exempted, never another", () => {
@@ -103,7 +115,7 @@ describe("reportOrderShipment", () => {
     const ac = fakeAgeCheck()
     const e = shipped([
       checkoutOrder(
-        { agecheck_status: "cleared" },
+        CLEARED,
         { fulfillments: [{ shipped_at: "2026-11-25T09:00:00Z" }, { shipped_at: "2026-11-25T08:00:00Z", canceled_at: "x" }, { shipped_at: "2026-11-25T10:00:00Z" }] } as any
       ),
     ])
@@ -123,13 +135,17 @@ describe("reportOrderShipment", () => {
     expect(e.db.get("order_01")!.metadata!.agecheck_shipped_uncleared_at).toEqual(expect.any(String))
     expect(e.alerts().map((a) => a.reason)).toEqual(["shipped_uncleared"])
     expect(ac.shipments).toHaveLength(1)
+    // A bare "cleared" AgeCheck never wrote counts as uncleared too.
+    const bare = shipped([checkoutOrder({ agecheck_status: "cleared" })])
+    await reportOrderShipment(bare.container, "order_01", "t", { deps })
+    expect(bare.alerts().map((a) => a.reason)).toEqual(["shipped_uncleared"])
   })
 
   it("skips exempt orders; a failure alerts and rethrows", async () => {
     const ac = fakeAgeCheck()
     const e = shipped([checkoutOrder({}, { metadata: {}, sales_channel_id: "sc_x" })])
     expect(await reportOrderShipment(e.container, "order_01", "t", { deps: fakeDeps(ac.client, { options: { exemptSalesChannelIds: ["sc_x"] } }).deps })).toBe("skipped")
-    const f = shipped([checkoutOrder({ agecheck_status: "cleared" })])
+    const f = shipped([checkoutOrder(CLEARED)])
     ac.client.reportShipment.mockRejectedValueOnce(new AgeCheckError("unavailable", "down", 503, "ReportShipment"))
     await expect(reportOrderShipment(f.container, "order_01", "t", { deps: fakeDeps(ac.client).deps })).rejects.toThrow("down")
     expect(f.alerts().map((a) => a.reason)).toEqual(["report_shipment_failed"])
@@ -163,7 +179,7 @@ describe("jobs", () => {
 
   it("the shipment backfill paces its calls and stops at RESOURCE_EXHAUSTED", async () => {
     const ac = fakeAgeCheck()
-    const orders = ["o1", "o2", "o3"].map((id) => checkoutOrder({ agecheck_status: "cleared" }, { id }))
+    const orders = ["o1", "o2", "o3"].map((id) => checkoutOrder(CLEARED, { id }))
     const e = fakeContainer(orders)
     ac.client.reportShipment
       .mockResolvedValueOnce(undefined)

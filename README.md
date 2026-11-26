@@ -250,7 +250,13 @@ Every order the plugin guards carries `metadata.agecheck_status`:
 
 **An external OMS or 3PL must ship only when `agecheck_status` is exactly `"cleared"`.** Treat an
 absent key on an order you know is age-restricted as held. Only the plugin writes `agecheck_*`
-keys: the admin and store routes refuse any write to them.
+keys: the admin and store routes refuse any write to them (`POST /admin/orders/:id`,
+`POST /admin/draft-orders` and `POST /admin/draft-orders/:id` answer `409 agecheck_metadata_locked`,
+since a converted draft keeps its metadata), and the generic workflow runner refuses the
+workflows behind those routes. As a second line, the plugin's own fulfilment block counts an order
+as cleared only when `agecheck_status` is `"cleared"` together with the `agecheck_verification_id`
+and `agecheck_cleared_at` it always writes with it, and every release run first drops `agecheck_*`
+state the plugin cannot have written (alert reason `foreign_state`).
 
 The key names and values are the ones Zavro's own AgeCheck code used, so existing integrations
 keep working. Other keys: `agecheck_verification_id`, `agecheck_reason`, `agecheck_bound_by`
@@ -274,8 +280,8 @@ held order.
 
 The answer is `{"code": "agecheck_held", "status": "...", "message": "..."}`. The dashboard's
 Create fulfillment and Mark as shipped buttons use these routes. The generic
-`POST /admin/workflows-executions/:workflow_id/run` refuses the fulfilment, shipment and
-order-update workflows outright. The shipping address (street, city, state, ZIP, country) of an
+`POST /admin/workflows-executions/:workflow_id/run` refuses the fulfilment, shipment,
+order-update, order-create and draft-order update and convert workflows outright. The shipping address (street, city, state, ZIP, country) of an
 order that carries `agecheck_status`, cleared ones included, cannot be changed, because AgeCheck
 clears an order for the address it verified. The name and phone can still be edited. The one
 exception is an order denied for `ship_to_mismatch`: restore the verified address, then retry.
@@ -317,7 +323,8 @@ The plugin emits two events. It has no error-tracking dependency of its own.
 - `agecheck.alert` with `{reason, level, message, order_id?, verification_id?, code?, rpc?, extra?}`.
   `reason` is one of `release_error`, `sweep_expired`, `test_mode_checkout`, `test_mode_clearance`,
   `hosted_session_failed`, `validate_not_wired`, `shipped_uncleared`, `report_shipment_failed`,
-  `report_shipments_job`, `links_blocked`, `denied_cancel_failed`, `hold_stale` or `review`.
+  `report_shipments_job`, `links_blocked`, `denied_cancel_failed`, `hold_stale`, `review` or
+  `foreign_state`.
   Alerts carry ids and codes only, never identity or address data.
 
 ```ts

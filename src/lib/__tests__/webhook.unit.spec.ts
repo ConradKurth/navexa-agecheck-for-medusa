@@ -203,7 +203,7 @@ describe("POST /webhooks/agecheck", () => {
     expect(t.statusEvents()).toHaveLength(1)
     expect(cancelRun).toHaveBeenCalledTimes(1)
 
-    const c = setup("passed", { agecheck_status: "cleared" })
+    const c = setup("passed", { agecheck_status: "cleared", agecheck_cleared_at: "2026-10-18T11:30:00.000Z" })
     expect((await deliver(c.container, passed({ state: "failed" }))).statusCode).toBe(200)
     expect(c.meta().agecheck_status).toBe("cleared")
     expect(c.writes).toEqual([])

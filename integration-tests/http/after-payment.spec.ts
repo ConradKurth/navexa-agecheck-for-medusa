@@ -1,12 +1,14 @@
 // After-payment mode: the order is accepted and held, an order-bound verification is started and its
 // shopper emailed a link (SendVerificationLink, recorded by the mock), every admin fulfilment route
 // answers 409 agecheck_held until a signed webhook releases the order, and a staff-created
-// (cartless) order is held by default too.
+// (cartless) order, a converted draft, is held by default too; no draft carries an agecheck_* key.
 process.env.AGECHECK_FIXTURE_MODE = "after-payment"
 
 import path from "path"
 import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
+import { Modules } from "@medusajs/framework/utils"
 import {
+  ADDRESS,
   adminHeaders,
   complete,
   mockGet,
@@ -112,6 +114,76 @@ medusaIntegrationTestRunner({
       const order = await api.get(`/admin/orders/${orderId}?fields=id,status,metadata`, { headers: adminHeaders() })
       expect(order.data.order.status).toBe("canceled")
       expect(order.data.order.metadata).toMatchObject({ agecheck_status: "denied", agecheck_reason: "not_verified", agecheck_denial: "canceled" })
+    })
+
+    const admin = () => ({ headers: adminHeaders(), validateStatus: () => true })
+    const draftBody = (metadata?: Record<string, unknown>) => ({
+      region_id: store.regionId,
+      sales_channel_id: store.salesChannelId,
+      email: "ada@example.com",
+      items: [{ variant_id: store.variantId, quantity: 1 }],
+      shipping_address: ADDRESS,
+      billing_address: ADDRESS,
+      ...(metadata ? { metadata } : {}),
+    })
+
+    it("a converted draft is a staff order and is held; drafts never take an agecheck_* key, by route or workflow runner", async () => {
+      const container = getContainer()
+      const forgedCreate = await api.post("/admin/draft-orders", draftBody({ agecheck_status: "cleared", note: "phone order" }), admin())
+      expect(forgedCreate.status).toBe(409)
+      expect(forgedCreate.data).toMatchObject({ code: "agecheck_metadata_locked", keys: ["agecheck_status"] })
+
+      const created = await api.post("/admin/draft-orders", draftBody({ note: "phone order" }), admin())
+      expect(created.status).toBe(200)
+      const draftId = created.data.draft_order.id
+      const forgedUpdate = await api.post(`/admin/draft-orders/${draftId}`, { metadata: { agecheck_status: "cleared" } }, admin())
+      expect(forgedUpdate.status).toBe(409)
+      expect(forgedUpdate.data).toMatchObject({ code: "agecheck_metadata_locked" })
+      expect((await api.post(`/admin/draft-orders/${draftId}`, { metadata: { note: "call first" } }, admin())).status).toBe(200)
+      for (const id of ["create-orders", "update-draft-order", "convert-draft-order"]) {
+        const run = await api.post(`/admin/workflows-executions/${id}/run`, { input: { id: draftId, metadata: { agecheck_status: "cleared" } } }, admin())
+        expect(run.status).toBe(409)
+        expect(run.data).toMatchObject({ code: "agecheck_workflow_blocked" })
+      }
+
+      // Converted (same order row, order.placed): held under staffOrders "hold", checked by email link.
+      expect((await api.post(`/admin/draft-orders/${draftId}/convert-to-order`, {}, admin())).status).toBe(200)
+      const meta = await waitFor(
+        () => orderMetadata(container, draftId),
+        (m) => m.agecheck_status === "pending" && typeof m.agecheck_verification_id === "string"
+      )
+      expect(meta).toMatchObject({ agecheck_bound_by: "order", note: "call first" })
+      const items = await orderItems(container, draftId)
+      const blocked = await api.post(`/admin/orders/${draftId}/fulfillments`, { items, location_id: store.stockLocationId }, admin())
+      expect(blocked.status).toBe(409)
+      expect(blocked.data).toMatchObject({ code: "agecheck_held", status: "pending" })
+    })
+
+    it("a cleared state written on a draft around the routes never ships: the block refuses it and the release run drops it", async () => {
+      const container = getContainer()
+      const created = await api.post("/admin/draft-orders", draftBody(), admin())
+      expect(created.status).toBe(200)
+      const draftId = created.data.draft_order.id
+      // As a path the plugin does not guard would (in-process code, an import, a script).
+      await container
+        .resolve(Modules.ORDER)
+        .updateOrders([{ id: draftId, metadata: { agecheck_status: "cleared", agecheck_cleared_at: new Date().toISOString() } }])
+      expect((await api.post(`/admin/draft-orders/${draftId}/convert-to-order`, {}, admin())).status).toBe(200)
+      const items = await orderItems(container, draftId)
+      // No verification bound: not a clearance, whether or not the release run has started.
+      const first = await api.post(`/admin/orders/${draftId}/fulfillments`, { items, location_id: store.stockLocationId }, admin())
+      expect(first.status).toBe(409)
+      expect(first.data).toMatchObject({ code: "agecheck_held" })
+      const meta = await waitFor(
+        () => orderMetadata(container, draftId),
+        (m) => m.agecheck_status === "pending" && typeof m.agecheck_verification_id === "string"
+      )
+      expect(meta.agecheck_cleared_at).toBeUndefined()
+      const requests = await mockGet("/__mock/requests")
+      expect(requests.map((r: any) => r.rpc)).toEqual(expect.arrayContaining(["CreateVerification", "GetClearance"]))
+      const again = await api.post(`/admin/orders/${draftId}/fulfillments`, { items, location_id: store.stockLocationId }, admin())
+      expect(again.status).toBe(409)
+      expect(again.data).toMatchObject({ code: "agecheck_held", status: "pending" })
     })
 
     it("refuses a non-US ship-to at checkout even in after-payment mode", async () => {

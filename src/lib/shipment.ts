@@ -7,7 +7,7 @@ import { agecheckDeps, type AgeCheckDeps } from "./deps"
 import { emitAlert } from "./events"
 import { ORDER_FIELDS, orderSubject, type AgeCheckOrder } from "./load"
 import { orderLockKey, withLock } from "./lock"
-import { writeOrderMetadata } from "./order-metadata"
+import { isAgeCheckCleared, writeOrderMetadata } from "./order-metadata"
 import { evaluateRequirement } from "./requirement"
 import { KEYS } from "./types"
 
@@ -49,7 +49,7 @@ export async function reportOrderShipment(
   if (!requirement.guarded) return "skipped"
   const m = order.metadata ?? {}
   if (m[KEYS.shipmentReportedAt]) return "already_reported"
-  const uncleared = m[KEYS.status] !== "cleared"
+  const uncleared = !isAgeCheckCleared(m)
   if (uncleared && !m[KEYS.shippedUnclearedAt]) {
     await withLock(container, orderLockKey(order.id), 15, () => writeOrderMetadata(container, order, { [KEYS.shippedUnclearedAt]: now.toISOString() }))
     await emitAlert(container, {

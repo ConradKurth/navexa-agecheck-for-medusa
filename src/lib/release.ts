@@ -12,7 +12,7 @@ import { agecheckDeps, type AgeCheckDeps } from "./deps"
 import { emitAlert, emitOrderUpdatedEvent, emitStatusChanged } from "./events"
 import { allowedOrderReturnUrl, sendLinkLocked } from "./links"
 import { loadOrder, orderSubject, type AgeCheckOrder } from "./load"
-import { writeOrderMetadata } from "./order-metadata"
+import { foreignAgeCheckKeys, isAgeCheckCleared, writeOrderMetadata } from "./order-metadata"
 import { isLockTimeout, orderLockKey, withLock } from "./lock"
 import { allowsTestRelease } from "./options"
 import { evaluateRequirement } from "./requirement"
@@ -401,6 +401,25 @@ async function recordReleaseError(run: Run, err: unknown): Promise<void> {
   }
 }
 
+/**
+ * Drops the AgeCheck keys on the order that no run of this plugin wrote (foreignAgeCheckKeys: a
+ * converted draft, an import, a script), so a typed agecheck_status "cleared" never answers
+ * already_cleared without GetClearance. True when it dropped any.
+ */
+async function forgetForeignState(run: Run): Promise<boolean> {
+  const foreign = foreignAgeCheckKeys(meta(run))
+  if (!foreign.length) return false
+  await write(run, Object.fromEntries(foreign.map((k) => [k, ""])))
+  await emitAlert(run.container, {
+    reason: "foreign_state",
+    level: "warning",
+    order_id: run.order.id,
+    message: `the order carried ${foreign.join(", ")} that AgeCheck did not write; dropped, and the order is checked as if they were never there`,
+    extra: { keys: foreign, trigger: run.trigger },
+  })
+  return true
+}
+
 /** Loads the order under its lock and runs `step` when the plugin guards it. */
 async function runForOrder(
   container: Container,
@@ -436,6 +455,11 @@ async function runForOrder(
       trigger,
     }
     try {
+      // Without the dropped keys the order may not be guarded after all (an exempt channel, say).
+      if (await forgetForeignState(run)) {
+        const after = evaluateRequirement(await orderSubject(container, order), deps.options, await deps.installedAt())
+        if (!after.guarded) return "skipped"
+      }
       return await step(run)
     } catch (err) {
       await recordReleaseError(run, err)
@@ -446,7 +470,10 @@ async function runForOrder(
   return outcome
 }
 
-/** The full run: held stamp, bind, attach, link, clearance. */
+/**
+ * The full run: held stamp, bind, attach, link, clearance. runForOrder has dropped foreign state, so
+ * a "cleared" here is one this plugin recorded (bound, with agecheck_cleared_at).
+ */
 async function processLocked(run: Run, opts: { freshKey?: boolean } = {}): Promise<AgeCheckOutcome> {
   if (meta(run)[KEYS.status] === "cleared") return releaseLocked(run)
   // An order that reached here without the cart's stamp (after-payment, staff order, a host that
@@ -485,7 +512,8 @@ export function retryStateRefusal(order: Pick<AgeCheckOrder, "status" | "metadat
   const m = order.metadata ?? {}
   const status = m[KEYS.status]
   const reason = m[KEYS.reason]
-  if (status === "cleared") return "cleared"
+  // A bare "cleared" AgeCheck never recorded is foreign: the retry run drops it and asks AgeCheck.
+  if (status === "cleared") return isAgeCheckCleared(m) ? "cleared" : null
   if (!present(status)) return null
   const parked =
     isReviewReason(reason) || reason === "replayed" || reason === "release_error" || reason === TEST_MODE_REASON || present(m[KEYS.sweepExpiredAt])
