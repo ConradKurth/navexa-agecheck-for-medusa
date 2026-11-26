@@ -77,19 +77,23 @@ export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, 
 }
 
 export const UNTRACKED_BATCH = 100
+/** Pages per sweep (up to 500 orders), so a store with many exempt orders never outruns the scan. */
+export const UNTRACKED_PAGES = 5
 /** An order younger than this is left to its order.placed run. */
 export const UNTRACKED_GRACE_MINUTES = 15
 /** Where the untracked-order scan stopped: {created_at, id} of the last order it looked at. */
 export const UNTRACKED_CURSOR_SETTING = "untracked_scan_cursor"
 
-// Orders with no AgeCheck state, in creation order after the cursor (created_at is compared as
-// Postgres returns it in text, so the cursor never loses its microseconds).
+// Orders with no AgeCheck state outside the exempt sales channels (a JSON array), in creation order
+// after the cursor. created_at is compared as Postgres returns it in text, so the cursor never loses
+// its microseconds.
 export const UNTRACKED_ORDERS_SQL = `SELECT id, created_at::text AS created_at FROM "order"
   WHERE deleted_at IS NULL AND is_draft_order = false AND status <> 'canceled'
     AND created_at < ?::timestamptz
     AND (created_at, id) > (?::timestamptz, ?)
     AND coalesce(metadata->>'${KEYS.status}', '') = ''
     AND coalesce(metadata->>'${KEYS.verificationId}', '') = ''
+    AND coalesce(sales_channel_id, '') NOT IN (SELECT jsonb_array_elements_text(?::jsonb))
   ORDER BY created_at ASC, id ASC
   LIMIT ?`
 
@@ -123,36 +127,46 @@ export async function alertUntrackedOrders(
   if (deps.options.mode === "off") return counts
   const installedAt = await deps.installedAt()
   if (!installedAt) return counts
-  const start = parseCursor(await deps.settings.get(UNTRACKED_CURSOR_SETTING)) ?? { created_at: installedAt.toISOString(), id: "" }
+  let saved = parseCursor(await deps.settings.get(UNTRACKED_CURSOR_SETTING)) ?? { created_at: installedAt.toISOString(), id: "" }
   const until = new Date(now.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString()
-  const { rows } = await pg.raw(UNTRACKED_ORDERS_SQL, [until, start.created_at, start.id, UNTRACKED_BATCH])
-  let cursor = start
-  for (const row of rows as Array<{ id: string; created_at: string }>) {
-    try {
-      const order = await loadOrder(container, row.id)
-      if (order && order.status !== "canceled") {
-        const requirement = await orderRequirement(container, deps, order)
-        if (requirement.guarded && !requirement.tracked) {
-          await emitAlert(container, {
-            reason: "untracked_order",
-            level: "error",
-            order_id: order.id,
-            message:
-              "the order has no AgeCheck state (placed while checks may have been off, or created around the order.placed run); it stays held and nothing re-checks it: press Retry clearance on the order",
-            extra: { created_at: row.created_at, staff_order: requirement.staffOrder },
-          })
-          counts.alerted++
+  const exemptChannels = JSON.stringify(deps.options.exemptSalesChannelIds)
+  let cursor = saved
+  for (let page = 0; page < UNTRACKED_PAGES; page++) {
+    const { rows } = await pg.raw(UNTRACKED_ORDERS_SQL, [until, cursor.created_at, cursor.id, exemptChannels, UNTRACKED_BATCH])
+    let failed = false
+    for (const row of rows as Array<{ id: string; created_at: string }>) {
+      try {
+        const order = await loadOrder(container, row.id)
+        if (order && order.status !== "canceled") {
+          const requirement = await orderRequirement(container, deps, order)
+          if (requirement.guarded && !requirement.tracked) {
+            await emitAlert(container, {
+              reason: "untracked_order",
+              level: "error",
+              order_id: order.id,
+              message:
+                "the order has no AgeCheck state (placed while checks may have been off, or created around the order.placed run); it stays held and nothing re-checks it: press Retry clearance on the order",
+              extra: { created_at: row.created_at, staff_order: requirement.staffOrder },
+            })
+            counts.alerted++
+          }
         }
+        counts.scanned++
+        cursor = { created_at: row.created_at, id: row.id }
+      } catch {
+        // Stop here: the next sweep starts again at this order.
+        counts.error++
+        failed = true
+        break
       }
-      counts.scanned++
-      cursor = { created_at: row.created_at, id: row.id }
-    } catch {
-      // Stop here: the next sweep starts again at this order.
-      counts.error++
-      break
     }
+    // Saved after every page, so an error on a later one never re-alerts this one.
+    if (cursor !== saved) {
+      await deps.settings.set(UNTRACKED_CURSOR_SETTING, JSON.stringify(cursor))
+      saved = cursor
+    }
+    if (failed || rows.length < UNTRACKED_BATCH) break
   }
-  if (cursor !== start) await deps.settings.set(UNTRACKED_CURSOR_SETTING, JSON.stringify(cursor))
   return counts
 }
 

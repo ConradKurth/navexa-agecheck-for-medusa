@@ -51,8 +51,9 @@ export const BOOT_ID: string = randomUUID()
 
 /**
  * A checkout mark counts only for an order created this long around it: the validate hook runs a
- * moment before the same completion creates the order. A mark outside the window is refused (the
- * order stays guarded), never accepted.
+ * moment before the same completion creates the order, and both times come from that process's
+ * clock (Medusa sets created_at in the process). A mark outside the window is refused (the order
+ * stays guarded), never accepted.
  */
 export const CHECKOUT_MARK_WINDOW_MS = { before: 5 * 60e3, after: 10 * 60e3 } as const
 

@@ -18,7 +18,7 @@ import { Client } from "pg"
 import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { agecheckDeps, attachAndRelease } from "@navexa/agecheck-medusa"
-import { sweepHeldOrders } from "../../src/lib/jobs"
+import { sweepHeldOrders, UNTRACKED_ORDERS_SQL } from "../../src/lib/jobs"
 import {
   ADDRESS,
   adminHeaders,
@@ -213,6 +213,29 @@ medusaIntegrationTestRunner({
       expect(retry.status).toBe(200)
       expect(retry.data.agecheck).toMatchObject({ untracked: false, bound_by: "order", verification_id: expect.stringMatching(/^acv_/) })
       expect(alerts.map((a) => a.reason)).not.toContain("validate_not_wired")
+    })
+
+    it("the untracked-order query skips exempt channels and every order up to its cursor, in Postgres", async () => {
+      const container = getContainer()
+      const orderModule = container.resolve(Modules.ORDER)
+      const create = async (salesChannelId: string, metadata: Record<string, unknown> = {}) =>
+        (await orderModule.createOrders([{ currency_code: "usd", region_id: store.regionId, sales_channel_id: salesChannelId, email: "ada@example.com", metadata } as any]))[0].id as string
+      const storefront = await create(store.salesChannelId)
+      const wholesale = await create(store.wholesaleChannelId)
+      await create(store.salesChannelId, { agecheck_status: "held" })
+      const pg = container.resolve(ContainerRegistrationKeys.PG_CONNECTION)
+      const [installed] = await sql<{ value: string }>(DB, `select value from navexa_agecheck_setting where key = 'installed_at'`)
+      const until = new Date(Date.now() + 60e3).toISOString()
+      const ids = async (afterAt: string, afterId: string, channels: string[]) =>
+        (await pg.raw(UNTRACKED_ORDERS_SQL, [until, afterAt, afterId, JSON.stringify(channels), 100])).rows as Array<{ id: string; created_at: string }>
+      const all = await ids(installed.value, "", [])
+      // Boot 1's three orders, then the two untracked ones created here; never the tracked one.
+      expect(all.map((r) => r.id).sort()).toEqual([execOrderId, httpOrderId, draftOrderId, storefront, wholesale].sort())
+      expect(all.slice(3).map((r) => r.id)).toEqual([storefront, wholesale])
+      expect((await ids(installed.value, "", [store.wholesaleChannelId])).map((r) => r.id)).not.toContain(wholesale)
+      // The cursor is the text Postgres returned: resuming after a row never returns it again.
+      const third = all[2]
+      expect((await ids(third.created_at, third.id, [])).map((r) => r.id)).toEqual(all.slice(3).map((r) => r.id))
     })
 
     it("a mark an off process left on a cart never reaches an order an on process places", async () => {

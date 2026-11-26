@@ -5,7 +5,7 @@ jest.mock("@medusajs/medusa/core-flows", () => ({
 
 import { EventEmitter } from "events"
 import { adminDraftOrderGuard, adminOrderUpdateGuard, draftConvertOffMark, fulfilmentGuard, storeCartGuard } from "../guards"
-import { alertUntrackedOrders, UNTRACKED_CURSOR_SETTING, UNTRACKED_GRACE_MINUTES, UNTRACKED_ORDERS_SQL } from "../jobs"
+import { alertUntrackedOrders, UNTRACKED_BATCH, UNTRACKED_CURSOR_SETTING, UNTRACKED_GRACE_MINUTES, UNTRACKED_ORDERS_SQL, UNTRACKED_PAGES } from "../jobs"
 import { orderRequirement } from "../load"
 import {
   BOOT_ID,
@@ -377,14 +377,20 @@ describe("the release run and the admin view", () => {
 })
 
 describe("alertUntrackedOrders (release sweep)", () => {
-  type Row = { id: string; created_at: string }
+  type Row = { id: string; created_at: string; sales_channel_id?: string }
   /** A fake pg that runs UNTRACKED_ORDERS_SQL's keyset over rows (ISO strings compare like timestamps). */
   function pgOver(rows: Row[]) {
     return {
-      raw: jest.fn(async (sql: string, [until, afterAt, afterId, limit]: any[]) => {
+      raw: jest.fn(async (sql: string, [until, afterAt, afterId, channels, limit]: any[]) => {
         if (sql !== UNTRACKED_ORDERS_SQL) throw new Error("unexpected sql")
+        const exempt: string[] = JSON.parse(channels)
         const after = (r: Row) => r.created_at > afterAt || (r.created_at === afterAt && r.id > afterId)
-        return { rows: rows.filter((r) => r.created_at < until && after(r)).sort((a, b) => (a.created_at + a.id < b.created_at + b.id ? -1 : 1)).slice(0, limit) }
+        return {
+          rows: rows
+            .filter((r) => r.created_at < until && after(r) && !exempt.includes(r.sales_channel_id ?? ""))
+            .sort((a, b) => (a.created_at + a.id < b.created_at + b.id ? -1 : 1))
+            .slice(0, limit),
+        }
       }),
     }
   }
@@ -400,11 +406,12 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const e = fakeContainer(orders)
     const { deps, settings } = fakeDeps(fakeAgeCheck().client, { options: { exemptSalesChannelIds: ["sc_wholesale"] }, installedAt: new Date("2026-11-01T00:00:00Z") })
     settings.set(OFF_MARK_KEY.cart("cart_o3"), checkoutMark({ cart_id: "cart_o3", at: "2026-11-25T08:00:01.000Z" }))
-    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string })))
+    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string, sales_channel_id: o.sales_channel_id as string })))
 
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 4, alerted: 2, error: 0 })
+    // The exempt channel's order is left out by the query itself.
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 3, alerted: 2, error: 0 })
     const [, bindings] = pg.raw.mock.calls[0]
-    expect(bindings).toEqual([new Date(NOW.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString(), "2026-11-01T00:00:00.000Z", "", 100])
+    expect(bindings).toEqual([new Date(NOW.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString(), "2026-11-01T00:00:00.000Z", "", '["sc_wholesale"]', 100])
     expect(e.alerts()).toEqual([
       expect.objectContaining({ reason: "untracked_order", level: "error", order_id: "o1", extra: { created_at: "2026-11-25T08:00:00.000Z", staff_order: false } }),
       expect.objectContaining({ reason: "untracked_order", order_id: "o4", extra: expect.objectContaining({ staff_order: true }) }),
@@ -414,6 +421,23 @@ describe("alertUntrackedOrders (release sweep)", () => {
     // The next sweep starts after the cursor: no order is alerted twice.
     expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
     expect(e.alerts()).toHaveLength(2)
+  })
+
+  it("reads up to UNTRACKED_PAGES pages per sweep, saving its place after each", async () => {
+    const orders = Array.from({ length: UNTRACKED_BATCH * UNTRACKED_PAGES + 30 }, (_, i) =>
+      order(`o${String(i).padStart(4, "0")}`, new Date(Date.parse("2026-11-25T08:00:00.000Z") + i * 1000).toISOString(), { sales_channel_id: "sc_wholesale" })
+    )
+    const e = fakeContainer(orders)
+    const { deps, settings } = fakeDeps(fakeAgeCheck().client)
+    const pg = pgOver(orders.map((o) => ({ id: o.id, created_at: o.created_at as string })))
+    const set = jest.spyOn(deps.settings, "set")
+    // Every order is held (no exemption here), so each one is alerted once.
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: UNTRACKED_BATCH * UNTRACKED_PAGES, alerted: UNTRACKED_BATCH * UNTRACKED_PAGES, error: 0 })
+    expect(pg.raw).toHaveBeenCalledTimes(UNTRACKED_PAGES)
+    expect(set).toHaveBeenCalledTimes(UNTRACKED_PAGES)
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 30, alerted: 30, error: 0 })
+    expect(JSON.parse(settings.get(UNTRACKED_CURSOR_SETTING)!).id).toBe(orders[orders.length - 1].id)
+    expect(new Set(e.alerts().map((a) => a.order_id)).size).toBe(orders.length)
   })
 
   it("leaves an order in its grace period to its order.placed run, and stops at an error so the next sweep retries it", async () => {
