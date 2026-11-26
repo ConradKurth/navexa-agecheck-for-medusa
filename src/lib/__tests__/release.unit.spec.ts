@@ -179,6 +179,14 @@ describe("denied orders (brief ruling: failed check = cancel + refund by default
     expect(cancelRun).not.toHaveBeenCalled()
   })
 
+  it("even with allowTestRelease, a test-mode denial is recorded but never cancels (no money moves on a test answer)", async () => {
+    const t = boundOrder("failed", {}, { allowTestRelease: true })
+    t.v.livemode = false
+    expect(await releaseIfCleared(t.container, "order_01", "webhook", t.opts)).toBe("denied")
+    expect(t.meta().agecheck_denial).toBe("held")
+    expect(cancelRun).not.toHaveBeenCalled()
+  })
+
   it("a failed cancel is recorded and alerted, and the order stays denied", async () => {
     const t = boundOrder("failed")
     cancelRun.mockRejectedValueOnce(new Error("payment provider down"))

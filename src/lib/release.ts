@@ -137,7 +137,8 @@ async function deny(run: Run, reason: string, extra: Record<string, unknown> = {
   await setStatus(run, "denied", { ...extra, [KEYS.reason]: reason })
   await warn(run, "agecheck: order denied; it stays held", reason)
   const { options } = run.deps
-  const live = livemode === true || allowsTestRelease(options)
+  // Woo rule: a test-mode denial never moves money, even where a test release is allowed.
+  const live = livemode === true
   const canceledBefore = m[KEYS.denial] === "canceled"
   if (reason === "not_verified" && options.deniedOrders === "cancel" && live && run.order.status !== "canceled" && !canceledBefore) {
     try {
