@@ -2,6 +2,7 @@
 // integration info and the cart-check store. Routes, subscribers, jobs and the validate hook get it
 // from the module service (agecheckDeps); unit tests build it from fakes.
 import type { AgeCheckClient } from "./client"
+import type { OffMark } from "./off-marks"
 import type { ResolvedOptions } from "./options"
 import type { GetIntegrationInfoResponse } from "./types"
 
@@ -41,6 +42,18 @@ export interface SettingStore {
   set(key: string, value: string): Promise<void>
 }
 
+/**
+ * The marks of orders placed while the plugin ran with mode "off" (off-marks.ts), in the plugin's
+ * own table. The write methods refuse unless this process runs with mode "off".
+ */
+export interface OffMarkStore {
+  /** The stored marks of an order and of the cart it was placed from, unvalidated. */
+  find(orderId: string, cartId: string | null): Promise<{ order: unknown; cart: unknown }>
+  writeOrder(orderId: string, mark: OffMark): Promise<void>
+  writeCart(cartId: string, mark: OffMark): Promise<void>
+  clearCart(cartId: string): Promise<void>
+}
+
 export type AgeCheckDeps = {
   options: ResolvedOptions
   /** The client for a key; null when the key is not configured. */
@@ -51,6 +64,11 @@ export type AgeCheckDeps = {
   settings: SettingStore
   /** When the plugin was installed (orders created before it are left alone); null when unknown. */
   installedAt(): Promise<Date | null>
+  /**
+   * Marks of orders placed while mode was "off" (0.1.1). Optional, so deps built the 0.1.0 way still
+   * fit: without it no mark is written or read, and every such order stays guarded.
+   */
+  offMarks?: OffMarkStore
 }
 
 type Container = { resolve: (key: string) => any }

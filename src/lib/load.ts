@@ -1,7 +1,8 @@
 // Query reads of carts and orders, with exactly the fields the AgeCheck paths use.
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import type { MedusaAddress } from "./address"
-import type { RequirementSubject } from "./requirement"
+import type { AgeCheckDeps } from "./deps"
+import { evaluateRequirement, type Requirement, type RequirementSubject } from "./requirement"
 
 type Container = { resolve: (key: string) => any }
 
@@ -104,10 +105,25 @@ export async function cartSubject(container: Container, cart: AgeCheckCart): Pro
 export async function orderSubject(container: Container, order: AgeCheckOrder): Promise<RequirementSubject> {
   return {
     kind: "order",
+    id: order.id,
     metadata: order.metadata,
     sales_channel_id: order.sales_channel_id,
     cart_id: order.cart?.id ?? null,
     allPickup: await allPickup(container, order.shipping_methods),
     created_at: order.created_at,
   }
+}
+
+/**
+ * The plugin's rules for a loaded order: evaluateRequirement, plus the order's off marks
+ * (off-marks.ts) read only when they can matter, for an untracked order the rules would otherwise
+ * hold. A store error propagates, so every caller fails closed (the fulfilment block answers 503).
+ */
+export async function orderRequirement(container: Container, deps: AgeCheckDeps, order: AgeCheckOrder): Promise<Requirement> {
+  const subject = await orderSubject(container, order)
+  const installedAt = await deps.installedAt()
+  const requirement = evaluateRequirement(subject, deps.options, installedAt)
+  if (!requirement.guarded || requirement.tracked || !deps.offMarks) return requirement
+  subject.offMarks = await deps.offMarks.find(order.id, subject.cart_id ?? null)
+  return evaluateRequirement(subject, deps.options, installedAt)
 }

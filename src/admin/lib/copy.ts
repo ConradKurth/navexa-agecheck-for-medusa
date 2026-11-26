@@ -47,6 +47,16 @@ export const LINK: Record<string, string> = {
 export const LINK_ASKS_AGAIN =
   "Nothing to resend: the plugin asks AgeCheck again on its own while it re-checks this order."
 
+/** A guarded order without any AgeCheck state (summary.untracked). */
+export const UNTRACKED_ORDER = "Untracked order: placed while checks may have been off; press Retry clearance."
+
+export const UNTRACKED_ORDER_DETAIL =
+  "AgeCheck has never checked this order, and nothing checks it on its own. Retry clearance starts the check now; if the shopper still has to verify, the plugin asks AgeCheck to email them a link."
+
+/** An order a process placed while the plugin ran with mode "off" (not held, never checked). */
+export const PLACED_WHILE_OFF_WARNING =
+  "Not age-verified: placed while AgeCheck checks were off (mode \"off\"), so it is not held. Confirm the buyer's age before fulfilling."
+
 export const STAFF_ORDER_WARNING =
   "Not age-verified: staff-created order, and the plugin is set to exempt staff orders (staffOrders: \"exempt\"). Confirm the buyer's age before fulfilling."
 

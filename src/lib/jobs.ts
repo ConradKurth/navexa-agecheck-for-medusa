@@ -1,6 +1,8 @@
 // The release sweep and the shipment backfill (ports of Zavro's jobs). Raw SQL, to select on metadata keys.
 import { AgeCheckError } from "./client"
 import type { AgeCheckDeps } from "./deps"
+import { emitAlert } from "./events"
+import { loadOrder, orderRequirement } from "./load"
 import { AGECHECK_REVIEW_REASONS, attachAndRelease, markSweepExpired, type AgeCheckOutcome } from "./release"
 import { reportOrderShipment } from "./shipment"
 import { KEYS } from "./types"
@@ -33,8 +35,9 @@ export const EXPIRED_ORDERS_SQL = `SELECT id FROM "order"
  * before AttachOrder (no webhook names an order then), and for emailed links a store-wide refusal
  * deferred: re-run every held or pending order not parked for review. Each HOLD answer rewrites the
  * order, so oldest-updated first rotates through a backlog larger than one batch. An order still held
- * past the lookback gets one alert (sweep_expired) instead of dropping out silently. Cart-check rows
- * older than 30 days are deleted.
+ * past the lookback gets one alert (sweep_expired) instead of dropping out silently. A guarded order
+ * with no AgeCheck state gets one alert too (alertUntrackedOrders). Cart-check rows older than 30 days
+ * are deleted.
  */
 export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, pg: PgLike, now: Date = new Date()): Promise<Record<string, number>> {
   const cutoff = new Date(now.getTime() - SWEEP_LOOKBACK_DAYS * 86400e3).toISOString()
@@ -58,10 +61,98 @@ export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, 
     }
   }
   try {
+    const untracked = await alertUntrackedOrders(container, deps, pg, now)
+    counts.untracked_scanned = untracked.scanned
+    counts.untracked_alerted = untracked.alerted
+    counts.error += untracked.error
+  } catch {
+    counts.error += 1
+  }
+  try {
     counts.cart_checks_deleted = await deps.cartChecks.deleteOlderThan(new Date(now.getTime() - CART_CHECK_TTL_DAYS * 86400e3))
   } catch {
     counts.error += 1
   }
+  return counts
+}
+
+export const UNTRACKED_BATCH = 100
+/** An order younger than this is left to its order.placed run. */
+export const UNTRACKED_GRACE_MINUTES = 15
+/** Where the untracked-order scan stopped: {created_at, id} of the last order it looked at. */
+export const UNTRACKED_CURSOR_SETTING = "untracked_scan_cursor"
+
+// Orders with no AgeCheck state, in creation order after the cursor (created_at is compared as
+// Postgres returns it in text, so the cursor never loses its microseconds).
+export const UNTRACKED_ORDERS_SQL = `SELECT id, created_at::text AS created_at FROM "order"
+  WHERE deleted_at IS NULL AND is_draft_order = false AND status <> 'canceled'
+    AND created_at < ?::timestamptz
+    AND (created_at, id) > (?::timestamptz, ?)
+    AND coalesce(metadata->>'${KEYS.status}', '') = ''
+    AND coalesce(metadata->>'${KEYS.verificationId}', '') = ''
+  ORDER BY created_at ASC, id ASC
+  LIMIT ?`
+
+type Cursor = { created_at: string; id: string }
+
+function parseCursor(raw: string | null): Cursor | null {
+  try {
+    const c = raw ? JSON.parse(raw) : null
+    return c && typeof c.created_at === "string" && typeof c.id === "string" ? { created_at: c.created_at, id: c.id } : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * One agecheck.alert (untracked_order) per guarded order that carries no AgeCheck state: placed while
+ * checks may have been off and left without an off mark (a crash, a host without the validate hook),
+ * or created around every workflow. Nothing re-checks such an order, so staff must press Retry
+ * clearance. The scan walks orders once, in creation order from the install, UNTRACKED_GRACE_MINUTES
+ * behind now (an order's own order.placed run comes first), keeping its place in the settings. It
+ * does nothing while mode is "off": then no untracked order is guarded, and the cursor must not pass
+ * orders the mode will hold once it is back on.
+ */
+export async function alertUntrackedOrders(
+  container: Container,
+  deps: AgeCheckDeps,
+  pg: PgLike,
+  now: Date = new Date()
+): Promise<{ scanned: number; alerted: number; error: number }> {
+  const counts = { scanned: 0, alerted: 0, error: 0 }
+  if (deps.options.mode === "off") return counts
+  const installedAt = await deps.installedAt()
+  if (!installedAt) return counts
+  const start = parseCursor(await deps.settings.get(UNTRACKED_CURSOR_SETTING)) ?? { created_at: installedAt.toISOString(), id: "" }
+  const until = new Date(now.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString()
+  const { rows } = await pg.raw(UNTRACKED_ORDERS_SQL, [until, start.created_at, start.id, UNTRACKED_BATCH])
+  let cursor = start
+  for (const row of rows as Array<{ id: string; created_at: string }>) {
+    try {
+      const order = await loadOrder(container, row.id)
+      if (order && order.status !== "canceled") {
+        const requirement = await orderRequirement(container, deps, order)
+        if (requirement.guarded && !requirement.tracked) {
+          await emitAlert(container, {
+            reason: "untracked_order",
+            level: "error",
+            order_id: order.id,
+            message:
+              "the order has no AgeCheck state (placed while checks may have been off, or created around the order.placed run); it stays held and nothing re-checks it: press Retry clearance on the order",
+            extra: { created_at: row.created_at, staff_order: requirement.staffOrder },
+          })
+          counts.alerted++
+        }
+      }
+      counts.scanned++
+      cursor = { created_at: row.created_at, id: row.id }
+    } catch {
+      // Stop here: the next sweep starts again at this order.
+      counts.error++
+      break
+    }
+  }
+  if (cursor !== start) await deps.settings.set(UNTRACKED_CURSOR_SETTING, JSON.stringify(cursor))
   return counts
 }
 

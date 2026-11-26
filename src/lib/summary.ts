@@ -30,6 +30,12 @@ export type AgeCheckSummary = {
    */
   link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean; asks_again: boolean }
   retry: { allowed: boolean; refusal: AgeCheckRetryRefusal | null }
+  /**
+   * A guarded order with no AgeCheck state (no agecheck_status, no verification): placed while checks
+   * may have been off without an off mark, or created around the order.placed run. Nothing re-checks
+   * it, so it stays held until staff press Retry clearance (the release sweep alerts once).
+   */
+  untracked: boolean
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null)
@@ -71,6 +77,7 @@ export function agecheckSummary(
       asks_again: asksAgain,
     },
     retry: { allowed: refusal === null, refusal },
+    untracked: requirement.guarded && !requirement.tracked && order.status !== "canceled",
   }
 }
 

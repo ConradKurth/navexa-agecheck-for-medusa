@@ -22,6 +22,8 @@ export type AgeCheckAlertReason =
   | "hold_stale"
   | "review"
   | "foreign_state"
+  /** A guarded order with no AgeCheck state at all, which nothing re-checks (the release sweep, once per order). */
+  | "untracked_order"
 
 export type AgeCheckAlert = {
   reason: AgeCheckAlertReason

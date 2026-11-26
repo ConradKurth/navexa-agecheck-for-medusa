@@ -2,7 +2,9 @@
 // the sweep and the fulfilment block. An order that carries agecheck_status or
 // agecheck_verification_id stays guarded in every mode and whatever the exemptions say (changing
 // settings never releases a held order); orders created before the plugin was installed are left
-// alone.
+// alone, and so is an untracked order a process in mode "off" marked when it placed it
+// (off-marks.ts).
+import { validOffMark, type OffMarks } from "./off-marks"
 import type { ExemptMetadataRule, ResolvedOptions } from "./options"
 import { AGECHECK_STATUS_KEY, AGECHECK_VERIFICATION_ID_KEY } from "./types"
 
@@ -16,6 +18,8 @@ export type ExemptReason =
   | "staff_order_exempt"
   | "before_install"
   | "no_items"
+  /** An untracked order a process in mode "off" marked when it placed it (off-marks.ts). */
+  | "placed_while_off"
 
 export type Requirement = { guarded: true; tracked: boolean; staffOrder: boolean } | { guarded: false; reason: ExemptReason }
 
@@ -28,6 +32,14 @@ export type RequirementSubject = {
   /** True when every shipping method is a pickup option (and there is at least one). */
   allPickup?: boolean
   created_at?: Date | string | null
+  /** Orders only: the order's id (a draft_order mark names it). */
+  id?: string | null
+  /**
+   * Orders only: the marks a process in mode "off" stored when it placed the order, read from the
+   * plugin's own table and never from metadata (orderRequirement reads them for an untracked order
+   * the rules would otherwise hold). Only a valid mark exempts (validOffMark).
+   */
+  offMarks?: OffMarks | null
 }
 
 const present = (v: unknown): v is string => typeof v === "string" && v !== ""
@@ -70,5 +82,7 @@ export function evaluateRequirement(subject: RequirementSubject, options: Requir
     const created = new Date(subject.created_at)
     if (!Number.isNaN(created.getTime()) && created.getTime() < installedAt.getTime()) return { guarded: false, reason: "before_install" }
   }
+  // Only an untracked order reaches here (a tracked one returned guarded above), whatever the mark says.
+  if (subject.kind === "order" && validOffMark(subject.offMarks, subject)) return { guarded: false, reason: "placed_while_off" }
   return { guarded: true, tracked: false, staffOrder }
 }

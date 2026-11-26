@@ -1,6 +1,7 @@
 import { MedusaService } from "@medusajs/framework/utils"
 import { createAgeCheckClient, type AgeCheckClient } from "../../lib/client"
-import type { AgeCheckDeps, CartCheckPatch, CartCheckRow, KeyKind } from "../../lib/deps"
+import type { AgeCheckDeps, CartCheckPatch, CartCheckRow, KeyKind, OffMarkStore } from "../../lib/deps"
+import { OFF_MARK_KEY, OFF_MARK_PREFIX, type OffMark } from "../../lib/off-marks"
 import { resolveOptions, type ResolvedOptions } from "../../lib/options"
 import type { GetIntegrationInfoResponse } from "../../lib/types"
 import CartCheck from "./models/cart-check"
@@ -15,7 +16,7 @@ type InfoEntry = { at: number; ttl: number; value: GetIntegrationInfoResponse | 
 /**
  * The navexa_agecheck module: the validated plugin options, the start and fulfilment clients, a
  * GetIntegrationInfo cache per key (fail closed: an unknown mode never admits or releases), and the
- * cart-check and settings tables.
+ * cart-check and settings tables (the settings table also holds the off marks).
  */
 class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) {
   protected readonly options_: ResolvedOptions
@@ -79,7 +80,13 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
     return row ? (row as { value: string }).value : null
   }
 
+  /** Writes a plugin-wide value. Off marks are refused here: only offMarkStore writes them. */
   async setSetting(key: string, value: string): Promise<void> {
+    if (key.startsWith(OFF_MARK_PREFIX)) throw new Error(`agecheck: ${OFF_MARK_PREFIX}* settings are written only by a process with mode "off"`)
+    await this.putSetting_(key, value)
+  }
+
+  protected async putSetting_(key: string, value: string): Promise<void> {
     const [row] = await this.listSettings({ key }, { take: 1 })
     if (row) await this.updateSettings({ id: (row as { id: string }).id, value })
     else await this.createSettings({ key, value })
@@ -104,6 +111,31 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
     }
   }
 
+  /**
+   * Off marks (lib/off-marks.ts) as rows of the settings table: no migration, and a table no core
+   * route, metadata or import writes. Only a process running with mode "off" may write one.
+   */
+  offMarkStore(): OffMarkStore {
+    const write = async (key: string, mark: OffMark) => {
+      if (this.options_.mode !== "off") throw new Error(`agecheck: only a process with mode "off" records an off mark (mode is "${this.options_.mode}")`)
+      await this.putSetting_(key, JSON.stringify(mark))
+    }
+    return {
+      find: async (orderId, cartId) => {
+        const keys = [OFF_MARK_KEY.order(orderId), ...(cartId ? [OFF_MARK_KEY.cart(cartId)] : [])]
+        const rows = (await this.listSettings({ key: keys }, { take: keys.length })) as Array<{ key: string; value: string }>
+        const value = (key: string) => rows.find((r) => r.key === key)?.value
+        return { order: value(keys[0]), cart: cartId ? value(OFF_MARK_KEY.cart(cartId)) : undefined }
+      },
+      writeOrder: (orderId, mark) => write(OFF_MARK_KEY.order(orderId), mark),
+      writeCart: (cartId, mark) => write(OFF_MARK_KEY.cart(cartId), mark),
+      clearCart: async (cartId) => {
+        const rows = (await this.listSettings({ key: OFF_MARK_KEY.cart(cartId) }, { select: ["id"] })) as Array<{ id: string }>
+        if (rows.length) await this.deleteSettings(rows.map((r) => r.id))
+      },
+    }
+  }
+
   deps(): AgeCheckDeps {
     const toRow = (r: unknown) => r as CartCheckRow
     return {
@@ -112,6 +144,7 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
       integrationInfo: (kind) => this.getIntegrationInfo(kind),
       installedAt: () => this.getInstalledAt(),
       settings: { get: (k) => this.getSetting(k), set: (k, v) => this.setSetting(k, v) },
+      offMarks: this.offMarkStore(),
       cartChecks: {
         find: async (cartId, shipToHash) => {
           const [row] = await this.listCartChecks({ cart_id: cartId, ship_to_hash: shipToHash }, { take: 1 })

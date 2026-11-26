@@ -5,10 +5,9 @@ import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { AgeCheckError } from "./client"
 import { agecheckDeps, type AgeCheckDeps } from "./deps"
 import { emitAlert } from "./events"
-import { ORDER_FIELDS, orderSubject, type AgeCheckOrder } from "./load"
+import { ORDER_FIELDS, orderRequirement, type AgeCheckOrder } from "./load"
 import { orderLockKey, withLock } from "./lock"
 import { isAgeCheckCleared, writeOrderMetadata } from "./order-metadata"
-import { evaluateRequirement } from "./requirement"
 import { KEYS } from "./types"
 
 type Container = { resolve: (key: string) => any }
@@ -45,7 +44,7 @@ export async function reportOrderShipment(
   const now = opts.now ?? new Date()
   const order = await loadShippedOrder(container, orderId)
   if (!order) return "skipped"
-  const requirement = evaluateRequirement(await orderSubject(container, order), deps.options, await deps.installedAt())
+  const requirement = await orderRequirement(container, deps, order)
   if (!requirement.guarded) return "skipped"
   const m = order.metadata ?? {}
   if (m[KEYS.shipmentReportedAt]) return "already_reported"
