@@ -138,7 +138,8 @@ async function deny(run: Run, reason: string, extra: Record<string, unknown> = {
   await warn(run, "agecheck: order denied; it stays held", reason)
   const { options } = run.deps
   const live = livemode === true || allowsTestRelease(options)
-  if (reason === "not_verified" && options.deniedOrders === "cancel" && live && run.order.status !== "canceled") {
+  const canceledBefore = m[KEYS.denial] === "canceled"
+  if (reason === "not_verified" && options.deniedOrders === "cancel" && live && run.order.status !== "canceled" && !canceledBefore) {
     try {
       await cancelOrder(run.container, run.order.id)
       run.order.status = "canceled"
@@ -153,7 +154,7 @@ async function deny(run: Run, reason: string, extra: Record<string, unknown> = {
         message: `the order failed its age check but could not be canceled automatically (${(err as Error)?.message ?? "error"}); cancel and refund it by hand`,
       })
     }
-  } else if (reason === "not_verified") {
+  } else if (reason === "not_verified" && !canceledBefore && m[KEYS.denial] !== "held") {
     await write(run, { [KEYS.denial]: "held" })
   }
   return "denied"
