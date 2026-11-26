@@ -69,12 +69,17 @@ export const REPORT_LOOKBACK_DAYS = 14
 export const REPORT_BATCH = 50
 export const REPORT_PACE_MS = 1000
 
+// Only orders AgeCheck tracks (Zavro's filter): an untracked order (exempt channel, pickup,
+// staff-exempt, shipped before the install) is skipped without a stamp, so it would come back every
+// day and, past REPORT_BATCH of them in the lookback, starve every guarded order of a slot. A guarded
+// order carries agecheck_status from its cart stamp or from the first step of its release run.
 export const SHIPPED_ORDERS_SQL = `SELECT o.id, min(f.shipped_at) AS shipped_at
   FROM "order" o
   JOIN order_fulfillment ofl ON ofl.order_id = o.id AND ofl.deleted_at IS NULL
   JOIN fulfillment f ON f.id = ofl.fulfillment_id AND f.deleted_at IS NULL AND f.canceled_at IS NULL
   WHERE o.deleted_at IS NULL AND o.is_draft_order = false
     AND f.shipped_at >= ?
+    AND (coalesce(o.metadata->>'${KEYS.status}', '') <> '' OR coalesce(o.metadata->>'${KEYS.verificationId}', '') <> '')
     AND coalesce(o.metadata->>'${KEYS.shipmentReportedAt}', '') = ''
   GROUP BY o.id
   ORDER BY min(f.shipped_at) ASC
@@ -84,9 +89,9 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 
 /**
  * Backstop for the shipment.created subscriber, and the only reporter for fulfilment-level shipments
- * (POST /admin/fulfillments/:id/shipment emits no shipment.created): report every guarded order with
- * a live fulfilment shipped in the lookback and no acknowledged report yet. Capped, paced well under
- * the key's refill, and stops at the first RESOURCE_EXHAUSTED so checkout keeps its budget.
+ * (POST /admin/fulfillments/:id/shipment emits no shipment.created): report every order AgeCheck
+ * tracks with a live fulfilment shipped in the lookback and no acknowledged report yet. Capped, paced
+ * well under the key's refill, and stops at the first RESOURCE_EXHAUSTED so checkout keeps its budget.
  */
 export async function reportShippedOrders(
   container: Container,

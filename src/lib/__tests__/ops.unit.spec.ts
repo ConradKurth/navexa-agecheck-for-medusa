@@ -174,5 +174,9 @@ describe("jobs", () => {
     expect(counts).toEqual({ scanned: 3, reported: 1, skipped: 0, error: 1, deferred: 1 })
     expect(sleep).toHaveBeenCalledTimes(1)
     expect(SHIPPED_ORDERS_SQL).toMatch(/agecheck_shipment_reported_at/)
+    // Only tracked orders take a batch slot (integration-tests/http/report-shipments-sql.spec.ts runs it in Postgres).
+    expect(SHIPPED_ORDERS_SQL).toContain(
+      "AND (coalesce(o.metadata->>'agecheck_status', '') <> '' OR coalesce(o.metadata->>'agecheck_verification_id', '') <> '')"
+    )
   })
 })
