@@ -1,5 +1,5 @@
 import { AgeCheckError } from "../client"
-import { EXPIRED_ORDERS_SQL, HELD_ORDERS_SQL, reportShippedOrders, SHIPPED_ORDERS_SQL, sweepHeldOrders } from "../jobs"
+import { EXPIRED_ORDERS_SQL, HELD_ORDERS_SQL, reportShippedOrders, SHIPPED_ORDERS_SQL, sweepHeldOrders, UNTRACKED_ORDERS_SQL } from "../jobs"
 import { BLOCK_TTL_MS, linkRefusal, LINK_BLOCK_SETTING, storeBlock } from "../links"
 import { AGECHECK_REVIEW_REASONS } from "../release"
 import { reportOrderShipment } from "../shipment"
@@ -179,12 +179,13 @@ describe("jobs", () => {
       raw: jest.fn(async (sql: string, bindings: unknown[]) => {
         if (sql === HELD_ORDERS_SQL) return { rows: [{ id: "order_01" }] }
         if (sql === EXPIRED_ORDERS_SQL) return { rows: [{ id: "order_old" }] }
+        if (sql === UNTRACKED_ORDERS_SQL) return { rows: [] }
         throw new Error("unexpected sql")
       }),
     }
     const now = new Date("2026-11-25T12:00:00Z")
     const counts = await sweepHeldOrders(e.container, deps, pg, now)
-    expect(counts).toMatchObject({ scanned: 1, cleared: 1, expired: 1, error: 0, cart_checks_deleted: 0 })
+    expect(counts).toMatchObject({ scanned: 1, cleared: 1, expired: 1, error: 0, cart_checks_deleted: 0, untracked_scanned: 0, untracked_alerted: 0 })
     const [, bindings] = pg.raw.mock.calls[0]
     expect(bindings).toEqual(["2026-10-26T12:00:00.000Z", ...AGECHECK_REVIEW_REASONS, 50])
     expect(HELD_ORDERS_SQL).toMatch(/metadata->>'agecheck_status' IN \('held', 'pending'\)/)

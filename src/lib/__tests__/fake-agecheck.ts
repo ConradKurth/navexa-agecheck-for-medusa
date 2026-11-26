@@ -7,6 +7,7 @@ import { mergeMetadata } from "@medusajs/framework/utils"
 import { AgeCheckError } from "../client"
 import type { AgeCheckDeps, CartCheckRow, KeyKind } from "../deps"
 import type { AgeCheckCart, AgeCheckOrder } from "../load"
+import { OFF_MARK_KEY, OFF_MARK_PREFIX } from "../off-marks"
 import { resolveOptions, type AgeCheckPluginOptions } from "../options"
 import type { GetIntegrationInfoResponse } from "../types"
 
@@ -308,7 +309,29 @@ export function fakeDeps(
     integrationInfo: async (kind) =>
       over.info && kind in over.info ? (over.info[kind] ?? null) : { ...LIVE_INFO, scopes: kind === "start" ? ["agecheck:verify"] : ["agecheck:clearance", "agecheck:verify"] },
     installedAt: async () => (over.installedAt === undefined ? new Date("2026-01-01T00:00:00Z") : over.installedAt),
-    settings: { get: async (k) => settings.get(k) ?? null, set: async (k, v) => void settings.set(k, v) },
+    settings: {
+      get: async (k) => settings.get(k) ?? null,
+      set: async (k, v) => {
+        if (k.startsWith(OFF_MARK_PREFIX)) throw new Error("off marks are written only through offMarks")
+        settings.set(k, v)
+      },
+    },
+    // As the module service stores them: settings rows, written only by a process in mode off.
+    offMarks: {
+      find: async (orderId, cartId) => ({
+        order: settings.get(OFF_MARK_KEY.order(orderId)),
+        cart: cartId ? settings.get(OFF_MARK_KEY.cart(cartId)) : undefined,
+      }),
+      writeOrder: async (orderId, mark) => {
+        if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
+        settings.set(OFF_MARK_KEY.order(orderId), JSON.stringify(mark))
+      },
+      writeCart: async (cartId, mark) => {
+        if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
+        settings.set(OFF_MARK_KEY.cart(cartId), JSON.stringify(mark))
+      },
+      clearCart: async (cartId) => void settings.delete(OFF_MARK_KEY.cart(cartId)),
+    },
     cartChecks: {
       find: async (cartId, hash) => [...rows.values()].find((r) => r.cart_id === cartId && r.ship_to_hash === hash) ?? null,
       listForCart: async (cartId) => [...rows.values()].filter((r) => r.cart_id === cartId),

@@ -1,0 +1,8 @@
+{
+  "name": "agecheck-medusa-fixture-app",
+  "private": true,
+  "description": "The integration suite's fixture Medusa app. The Medusa CLI runs only in a directory whose package.json names @medusajs/cli (mode-off.spec boots it with the CLI); the packages resolve from the repo root.",
+  "devDependencies": {
+    "@medusajs/cli": "*"
+  }
+}
