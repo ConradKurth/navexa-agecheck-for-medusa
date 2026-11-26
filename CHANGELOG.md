@@ -3,6 +3,33 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
+## 0.1.1 (2026-11-26)
+
+### Fixed
+
+- An order placed while `mode` was `"off"` carries no `agecheck_*` key. When the mode came back on,
+  0.1.0 held it: the fulfilment block answered `409 agecheck_held`, the release sweep never picked it
+  up, and no one was told. Now the process that places the order marks it, but only when that
+  process itself runs with mode `"off"`: the validate hook marks the cart it admits, and
+  `POST /admin/draft-orders/:id/convert-to-order` marks the converted order once it has answered
+  2xx. The mark records the mode, the process's boot id and the time, in the plugin's settings table
+  (no migration), where no route, metadata or import can write it. A process in another mode never
+  writes a mark, and its checkout deletes a mark an off process left on the cart. An untracked
+  order with a valid mark is exempt (reason `placed_while_off`); the order panel warns that it was
+  never age-verified. The `order.placed` subscriber writes no mark: the worker that runs it is not
+  always the process that placed the order.
+- An order without a mark stays held, as before (a crash, a host without the validate hook, an
+  order created around every workflow). It is no longer stranded silently: the release sweep emits
+  one `agecheck.alert` with reason `untracked_order` per such order, and the order panel shows
+  "Untracked order: placed while checks may have been off; press Retry clearance" (summary field
+  `untracked`).
+- Retry clearance on such an order no longer raises a misleading `validate_not_wired` alert.
+
+### Added
+
+- `GET /admin/orders/:id/agecheck` answers `placed_while_off`, and its summary carries `untracked`.
+- README: [Turning checks off and back on](README.md#turning-checks-off-and-back-on).
+
 ## 0.1.0 (2026-11-26)
 
 First release. Requires Medusa `^2.22.0` and Node 20 or newer. CI runs Medusa 2.22.2 (pinned) and

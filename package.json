@@ -1,6 +1,6 @@
 {
   "name": "@navexa/agecheck-medusa",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Navexa AgeCheck for Medusa v2: age verification before payment, held orders until AgeCheck clears them, and a fulfilment block for uncleared orders.",
   "license": "MIT",
   "author": "Navexa (https://navexa.co)",
