@@ -29,8 +29,10 @@ module.exports = {
       transform,
       moduleFileExtensions: ["js", "ts", "json"],
       testMatch: ["<rootDir>/integration-tests/http/**/*.spec.[jt]s"],
-      modulePathIgnorePatterns: ["<rootDir>/.medusa/", "<rootDir>/integration-tests/app/.medusa/"],
+      // The fixture apps load the built plugin from .medusa/server, so it must stay resolvable here.
+      modulePathIgnorePatterns: ["<rootDir>/integration-tests/app/.medusa/", "<rootDir>/integration-tests/app-hook-module/.medusa/"],
       setupFiles: ["<rootDir>/integration-tests/setup.js"],
+      globalSetup: "<rootDir>/integration-tests/global-setup.js",
     },
   ],
 }
