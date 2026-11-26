@@ -219,19 +219,63 @@ the cart completes.
   confirms the card client-side, so the check goes first).
 - Custom storefronts: [`examples/plain-js`](examples/plain-js).
 
-Load the loader pinned, with its SRI hash from `https://verify.navexa.co/js/manifest.json`:
+### The loader
+
+Load the loader pinned, with its SRI hash. Version 1.0.1 is the current one; its hashes are in
+`https://verify.navexa.co/js/manifest.json` (`versions["1.0.1"].files`):
 
 ```html
-<script src="https://verify.navexa.co/js/agecheck-1.0.0.js"
-        integrity="sha384-<from /js/manifest.json>" crossorigin="anonymous"></script>
+<script src="https://verify.navexa.co/js/agecheck-1.0.1.js"
+        integrity="sha384-xo57eBf4qeC3Lul6pSHYqt+UN/n1IdnEyJcMwjL7EG5b2Zu9rqY9FRECaojDDyxb"
+        crossorigin="anonymous"></script>
 ```
 
-The moving alias `agecheck-1.js` cannot carry an SRI hash. If the script fails to load, open
-`hosted_url` in a new window instead (the examples do), and refresh when the shopper comes back.
+Every versioned file is immutable and served forever, so a pinned version keeps working. The moving
+alias `agecheck-1.js` changes, so it cannot carry an SRI hash. Check the manifest for a newer 1.x
+before you pin.
 
-Your storefront's Content-Security-Policy must allow `https://verify.navexa.co` in `script-src`,
-`frame-src` and `connect-src`. It must not send a `Permissions-Policy` that turns off the camera
-(for example `camera=()`): the ID and selfie step runs inside AgeCheck's frame.
+`verify()` resolves once and never rejects for anything the shopper does:
+
+| Result | When |
+|---|---|
+| `{status: "passed" \| "failed", verificationId?}` | AgeCheck's page reported a decision, or the status poll read one |
+| `{status: "closed", verificationId?}` | the shopper closed the modal (close button, Escape, or "Return to checkout") |
+
+It rejects only for a caller mistake (a `url` that is not an AgeCheck session page on the host). From
+1.0.1 a pass shows **Verified** for about 0.9 seconds before the modal closes. None of these results
+lets the order through: always call refresh, and act on its answer.
+
+The loader also accepts `verify({start: () => Promise<{url} | {status, message?}>})`. In that form,
+a `start()` answer with no `url` resolves at once with its status and opens nothing. That status is
+`passed`, `refused`, `not_required` or `unavailable`; any other status rejects. The plugin's start
+answer is not in that shape (it says `pending` with a `hosted_url`, `required: false`, or `failed`),
+so the examples call start themselves and pass only `{url: hosted_url}` to `verify()`. If you use
+the `start` form, map the answer: `hosted_url` to `{url}`, `required: false` to `not_required`,
+and `passed`, `refused` and `unavailable` unchanged. Handle `failed` and `none` yourself; do not
+pass them on.
+
+If the loader did not load (blocked or offline), send the shopper to `hosted_url` in the same tab,
+as the examples do. Do not open a new window there: after the start round trip the click's user
+gesture is gone, and browsers block the popup. AgeCheck's page sends the shopper back to
+`returnUrl` when they are done, and the next start answers `passed`.
+
+### Content-Security-Policy and Permissions-Policy
+
+If your storefront sends a Content-Security-Policy, it must allow:
+
+- `script-src https://verify.navexa.co` for the loader (or your own copy's origin);
+- `frame-src https://verify.navexa.co` for the modal's frame (the ID check's provider is nested
+  inside AgeCheck's frame, so your page never frames it);
+- `connect-src https://verify.navexa.co` for the status poll.
+
+Do not send a `Permissions-Policy` that turns off the camera or microphone (`camera=()`,
+`microphone=()`): the browser then blocks them inside the frame, and the ID and selfie step cannot
+run. The loader asks for exactly `allow="camera; microphone; fullscreen; clipboard-write"` on the
+frame. You do not need a `camera *` policy.
+
+Your storefront's origin must also be one of the store's AgeCheck allowed origins (see
+[AgeCheck dashboard setup](#agecheck-dashboard-setup)). AgeCheck checks it before it allows the
+frame, sends messages to the page, or answers the status poll's CORS request.
 
 An optional free entry gate ("Are you 21 or older?") comes with the same loader. Its minimum age
 should be the store's minimum age from `GET /store/agecheck/config`. The gate is a
@@ -366,8 +410,9 @@ plugin's two tables can be dropped after removal.
   After an order is placed it sends the billing name, email and address for an emailed check. For a
   signed-in customer it sends the Medusa customer id as `customer_ref`; AgeCheck stores only a keyed
   hash of it. It never sends a date of birth.
-- The plugin's own table stores ids, statuses and a keyed hash of the ship-to; no personal data.
-  Order metadata holds ids, statuses and timestamps.
+- The plugin's own table stores ids, statuses and a SHA-256 hash of the cart id with the ship-to,
+  never the address itself. The hash is not keyed: anyone who can read the table and guesses an
+  address can test it. Order metadata holds ids, statuses and timestamps.
 - Requests from shoppers to access or delete their AgeCheck data are handled by Navexa AgeCheck:
   forward them to support@navexa.co.
 

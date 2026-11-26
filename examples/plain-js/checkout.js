@@ -1,7 +1,11 @@
 // Plain JS for a custom storefront: run the age check before the shopper pays. Needs the publishable
-// key header on every /store call and the loader on the page:
-//   <script src="https://verify.navexa.co/js/agecheck-1.0.0.js"
-//           integrity="sha384-<from https://verify.navexa.co/js/manifest.json>" crossorigin="anonymous"></script>
+// key header on every /store call and the loader on the page, pinned with its SRI hash (from
+// https://verify.navexa.co/js/manifest.json, versions["1.0.1"].files):
+//   <script src="https://verify.navexa.co/js/agecheck-1.0.1.js"
+//           integrity="sha384-xo57eBf4qeC3Lul6pSHYqt+UN/n1IdnEyJcMwjL7EG5b2Zu9rqY9FRECaojDDyxb"
+//           crossorigin="anonymous"></script>
+// A CSP must allow https://verify.navexa.co in script-src, frame-src and connect-src; no
+// Permissions-Policy camera=() or microphone=() (the ID and selfie step runs in AgeCheck's frame).
 const MEDUSA_URL = "https://api.shop.example" // your Medusa backend
 const PUBLISHABLE_KEY = "pk_..." // your storefront's publishable API key
 
@@ -22,9 +26,17 @@ export async function ensureAgeVerified(cartId) {
   try {
     answer = await agecheck(cartId, "start")
     if (answer.required && answer.status === "pending" && answer.hosted_url) {
-      // C2 v2: the modal; never rejects for the shopper's actions (closing resolves {status: "closed"}).
+      if (!window.NavexaAgeCheck) {
+        // The loader did not load. No window.open here: the click's user gesture is gone after the
+        // start fetch, so browsers block the popup. AgeCheck's page in this tab returns the shopper to
+        // the plugin's returnUrl (your checkout) when done; the next start answers "passed".
+        window.location.assign(answer.hosted_url)
+        return new Promise(() => {}) // the page is leaving
+      }
+      // C2 v2 modal. It never rejects for the shopper's actions: {status: "passed" | "failed"} once
+      // AgeCheck decided, {status: "closed"} when the shopper closed it. Either way the server decides:
       await window.NavexaAgeCheck.verify({ url: answer.hosted_url })
-      answer = await agecheck(cartId, "refresh") // the server's answer, not the modal's, decides
+      answer = await agecheck(cartId, "refresh")
     }
   } catch {
     return { ok: false, message: "Age verification is temporarily unavailable. Please try again in a minute." }

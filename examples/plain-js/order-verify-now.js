@@ -8,6 +8,8 @@ export async function verifyOrderNow(medusaUrl, publishableKey, orderId) {
   })
   const body = await res.json()
   if (!res.ok) return { ok: false, message: body.message } // 409 age_verified: nothing to do
-  await window.NavexaAgeCheck.verify({ url: body.hosted_url })
-  return { ok: true } // the order is released by AgeCheck's webhook, not by this page
+  // Resolves {status: "passed" | "failed" | "closed"}; UX only. The order is released by AgeCheck's
+  // webhook (or the plugin's sweep), never by this page.
+  const result = await window.NavexaAgeCheck.verify({ url: body.hosted_url })
+  return { ok: true, status: result.status }
 }

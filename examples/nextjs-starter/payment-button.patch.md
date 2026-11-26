@@ -20,19 +20,25 @@ const handlePayment = async () => {
 }
 ```
 
-In `src/app/[countryCode]/(checkout)/layout.tsx`, load the loader pinned with its SRI hash (both from
-`https://verify.navexa.co/js/manifest.json`; the moving `agecheck-1.js` alias cannot carry one):
+In `src/app/[countryCode]/(checkout)/layout.tsx`, load the loader pinned with its SRI hash (from
+`https://verify.navexa.co/js/manifest.json`, `versions["1.0.1"].files`; the moving `agecheck-1.js`
+alias cannot carry one):
 
 ```tsx
 import Script from "next/script"
 
 <Script
-  src="https://verify.navexa.co/js/agecheck-1.0.0.js"
-  integrity="sha384-<from /js/manifest.json>"
+  src="https://verify.navexa.co/js/agecheck-1.0.1.js"
+  integrity="sha384-xo57eBf4qeC3Lul6pSHYqt+UN/n1IdnEyJcMwjL7EG5b2Zu9rqY9FRECaojDDyxb"
   crossOrigin="anonymous"
   strategy="afterInteractive"
 />
 ```
+
+If the storefront sends a Content-Security-Policy (for example from `next.config.js` headers or
+middleware), allow `https://verify.navexa.co` in `script-src`, `frame-src` and `connect-src`, and do
+not send `Permissions-Policy: camera=()` or `microphone=()` (the ID and selfie step runs in
+AgeCheck's frame). See the plugin README, "Content-Security-Policy and Permissions-Policy".
 
 `placeOrder()` can still fail with the plugin's refusal (for example a pass older than 24 hours,
 or a ship-to changed after the check): show `error.message`, which is shopper copy.
