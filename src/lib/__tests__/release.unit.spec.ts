@@ -277,7 +277,7 @@ describe("attachAndRelease: binding", () => {
     expect(await attachAndRelease(channel.container, "order_01", "placed", { deps: fakeDeps(ac.client, { options: { exemptSalesChannelIds: ["sc_wholesale"] } }).deps })).toBe(
       "skipped"
     )
-    const navexa = fakeContainer([checkoutOrder({}, { metadata: { source: "navexa" } })])
+    const navexa = fakeContainer([checkoutOrder({}, { metadata: { source: "navexa" }, cart: null })])
     expect(
       await attachAndRelease(navexa.container, "order_01", "placed", { deps: fakeDeps(ac.client, { options: { exemptMetadata: [{ key: "source", equals: "navexa" }] } }).deps })
     ).toBe("skipped")

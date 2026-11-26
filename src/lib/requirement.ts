@@ -32,6 +32,11 @@ export type RequirementSubject = {
 
 const present = (v: unknown): v is string => typeof v === "string" && v !== ""
 
+/** The metadata keys exemptMetadata rules name: a shopper may never set them on a cart. */
+export function exemptMetadataKeys(options: Pick<ResolvedOptions, "exemptMetadata">): string[] {
+  return options.exemptMetadata.map((r) => r.key)
+}
+
 /** Whether an order is on the AgeCheck track already (its keys are sticky). */
 export function isTracked(metadata: Record<string, unknown> | null | undefined): boolean {
   const m = metadata ?? {}
@@ -54,7 +59,9 @@ export function evaluateRequirement(subject: RequirementSubject, options: Requir
   if (subject.sales_channel_id && options.exemptSalesChannelIds.includes(subject.sales_channel_id)) {
     return { guarded: false, reason: "exempt_channel" }
   }
-  if (subject.kind === "order" && matchesExemptMetadata(subject.metadata, options.exemptMetadata)) {
+  // Only an order without a cart (an import, an OMS-created order): a checkout order inherits its
+  // metadata from the shopper-editable cart, so a rule there would let a shopper exempt themselves.
+  if (staffOrder && matchesExemptMetadata(subject.metadata, options.exemptMetadata)) {
     return { guarded: false, reason: "exempt_metadata" }
   }
   if (options.exemptPickup && subject.allPickup) return { guarded: false, reason: "pickup" }

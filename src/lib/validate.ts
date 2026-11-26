@@ -11,7 +11,7 @@ import { agecheckDeps, type AgeCheckDeps } from "./deps"
 import { emitAlert } from "./events"
 import { allPickup, type AgeCheckCart } from "./load"
 import { refusalMessage, type CheckoutRefusal } from "./messages"
-import { evaluateRequirement } from "./requirement"
+import { evaluateRequirement, matchesExemptMetadata } from "./requirement"
 import { AGECHECK_METADATA_PREFIX, AGECHECK_STATUS_KEY, type Verification } from "./types"
 import { passIsFresh, verificationVerdict } from "./verdict"
 
@@ -57,6 +57,8 @@ export async function decideCheckout(args: {
   // The cart carries only the plugin's own stamp; anything else under agecheck_ is forged (the order
   // inherits cart metadata, so a forged agecheck_status "cleared" would ship it).
   if (forgedCartKeys(metadata).length) return { ok: false, reason: "unverified" }
+  // A cart claiming an exemptMetadata key (source=navexa, ...) is forged: only cartless orders carry them.
+  if (options.exemptMetadata.length && matchesExemptMetadata(metadata, options.exemptMetadata)) return { ok: false, reason: "unverified" }
   const requirement = evaluateRequirement({ kind: "cart", metadata, sales_channel_id: cart.sales_channel_id, allPickup: args.allPickup }, options, null)
   if (!requirement.guarded) return { ok: true }
 

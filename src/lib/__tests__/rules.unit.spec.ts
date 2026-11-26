@@ -67,8 +67,10 @@ describe("evaluateRequirement", () => {
 
   it("exempts channels, metadata rules (orders only), pickup, and orders older than the install", () => {
     expect(evaluateRequirement(order({ sales_channel_id: "sc_wholesale" }), options, installed)).toEqual({ guarded: false, reason: "exempt_channel" })
-    expect(evaluateRequirement(order({ metadata: { source: "navexa" } }), options, installed)).toEqual({ guarded: false, reason: "exempt_metadata" })
-    expect(evaluateRequirement(order({ metadata: { shopify_order_id: "123" } }), options, installed)).toMatchObject({ reason: "exempt_metadata" })
+    expect(evaluateRequirement(order({ cart_id: null, metadata: { source: "navexa" } }), options, installed)).toEqual({ guarded: false, reason: "exempt_metadata" })
+    expect(evaluateRequirement(order({ cart_id: null, metadata: { shopify_order_id: "123" } }), options, installed)).toMatchObject({ reason: "exempt_metadata" })
+    // A checkout order inherits shopper-editable cart metadata, so a rule never exempts it.
+    expect(evaluateRequirement(order({ metadata: { source: "navexa" } }), options, installed).guarded).toBe(true)
     // Shopper-editable cart metadata never exempts a cart.
     expect(evaluateRequirement({ kind: "cart", metadata: { source: "navexa" } }, options, null).guarded).toBe(true)
     expect(evaluateRequirement(order({ allPickup: true }), options, installed)).toEqual({ guarded: false, reason: "pickup" })

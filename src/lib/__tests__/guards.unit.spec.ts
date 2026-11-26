@@ -62,6 +62,13 @@ describe("storeCartGuard", () => {
     expect((await call(storeCartGuard, e.container, "/store/carts", {}, { metadata: { agecheck_status: "held" } })).res.statusCode).toBe(400)
   })
 
+  it("refuses a shopper setting a key an exemptMetadata rule names", async () => {
+    const e = env([], [checkoutCart()], { exemptMetadata: [{ key: "source", equals: "navexa" }] })
+    expect((await call(storeCartGuard, e.container, "/store/carts/cart_01", { id: "cart_01" }, { metadata: { source: "navexa" } })).res.statusCode).toBe(400)
+    expect((await call(storeCartGuard, e.container, "/store/carts", {}, { metadata: { source: "anything" } })).res.statusCode).toBe(400)
+    expect((await call(storeCartGuard, e.container, "/store/carts/cart_01", { id: "cart_01" }, { metadata: { gift: 1 } })).passed).toBe(true)
+  })
+
   it("refuses a sales channel change while exempt channels exist", async () => {
     const e = env([], [checkoutCart()], { exemptSalesChannelIds: ["sc_wholesale"] })
     expect((await call(storeCartGuard, e.container, "/store/carts/cart_01", { id: "cart_01" }, { sales_channel_id: "sc_wholesale" })).res.statusCode).toBe(400)

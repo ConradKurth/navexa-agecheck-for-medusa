@@ -232,6 +232,7 @@ describe("POST /webhooks/agecheck", () => {
     const t = setup("passed", { source: "navexa", agecheck_status: undefined, agecheck_verification_id: undefined, agecheck_attached_at: undefined }, {
       exemptMetadata: [{ key: "source", equals: "navexa" }],
     })
+    t.db.get("order_01")!.cart = null
     expect((await deliver(t.container, passed())).statusCode).toBe(200)
     expect(t.client.getClearance).not.toHaveBeenCalled()
     expect(t.writes).toEqual([])

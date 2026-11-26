@@ -5,6 +5,7 @@ import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { addressLockKey, type MedusaAddress } from "./address"
 import { agecheckDeps } from "./deps"
 import { orderHoldState } from "./fulfilment"
+import { exemptMetadataKeys } from "./requirement"
 import { ADDRESS_LOCKED_MESSAGE, heldMessage } from "./messages"
 import { AGECHECK_METADATA_PREFIX, AGECHECK_STATUS_KEY, KEYS } from "./types"
 
@@ -64,13 +65,19 @@ export async function storeCartGuard(req: MedusaRequest, res: MedusaResponse, ne
   if (changed.length) {
     return refuse(res, 400, { type: "not_allowed", message: `Only age verification can set ${changed.join(", ")}.` })
   }
+  let deps: ReturnType<typeof agecheckDeps> | null = null
+  try {
+    deps = agecheckDeps(req.scope)
+  } catch {
+    deps = null
+  }
+  const sent = body.metadata && typeof body.metadata === "object" ? (body.metadata as Record<string, unknown>) : {}
+  const exemptKeys = deps ? exemptMetadataKeys(deps.options).filter((k) => sent[k] !== undefined && sent[k] !== "") : []
+  if (exemptKeys.length) {
+    return refuse(res, 400, { type: "not_allowed", message: `A cart can't set ${exemptKeys.join(", ")}.` })
+  }
   if (touchesChannel && cartId) {
-    let exempt: string[] = []
-    try {
-      exempt = agecheckDeps(req.scope).options.exemptSalesChannelIds
-    } catch {
-      exempt = []
-    }
+    const exempt = deps?.options.exemptSalesChannelIds ?? []
     if (exempt.length && body.sales_channel_id !== current.sales_channel_id) {
       return refuse(res, 400, { type: "not_allowed", message: "A cart's sales channel can't be changed." })
     }

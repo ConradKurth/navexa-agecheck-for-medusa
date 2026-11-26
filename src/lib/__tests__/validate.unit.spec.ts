@@ -48,6 +48,12 @@ describe("decideCheckout", () => {
     expect(await t.decide(checkoutCart({ metadata: {} }))).toEqual({ ok: true })
   })
 
+  it("refuses a cart claiming an exemptMetadata key (only cartless orders carry them)", async () => {
+    const t = setup("passed", { options: { exemptMetadata: [{ key: "source", equals: "navexa" }] } })
+    expect(await t.decide(stamped({ metadata: { agecheck_status: "held", source: "navexa" } }))).toEqual({ ok: false, reason: "unverified" })
+    expect(await t.decide(stamped({ metadata: { agecheck_status: "held", source: "web" } }))).toEqual({ ok: true })
+  })
+
   it("refuses without the stamp, without a row, and names a ship-to changed since the check", async () => {
     const t = setup()
     expect(await t.decide(checkoutCart({ metadata: {} }))).toEqual({ ok: false, reason: "unverified" })
