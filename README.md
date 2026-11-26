@@ -375,7 +375,7 @@ plugin's two tables can be dropped after removal.
 npm install
 npm run typecheck
 npm run test:unit                 # unit specs (no database)
-npm run test:mock                 # the vendored mock engine's own tests
+npm run test:mock                 # the mock engine's own tests
 npm run build                     # medusa plugin:build -> .medusa/server
 DB_HOST=localhost DB_PORT=5432 DB_USERNAME=postgres DB_PASSWORD=postgres npm run test:integration
 npm pack --json > pack.json && node scripts/check-pack.mjs pack.json navexa-agecheck-medusa-*.tgz
@@ -384,7 +384,13 @@ npm pack --json > pack.json && node scripts/check-pack.mjs pack.json navexa-agec
 The integration suite boots two fixture Medusa apps (`integration-tests/app`, which has its own
 validate hook, and `integration-tests/app-hook-module`, which imports the opt-in hook module). They
 load the **built** plugin by its package name and talk to a mock AgeCheck engine
-(`tests/mock-agecheck`, vendored from the WooCommerce plugin) that the suite starts itself.
+(`tests/mock-agecheck`) that the suite starts itself. Its Connect RPCs are vendored from the
+WooCommerce plugin's mock. Its embedded hosted page (`/v/<token>?embed=1`, the page the loader's
+modal frames) is the shared AgeCheck mock (`agecheck-js/mock`), mounted unchanged as
+`hosted-engine.mjs`. The header of `tests/mock-agecheck/server.mjs` records both sources. To try a
+storefront against it with a local loader build, run
+`node tests/mock-agecheck/server.mjs --js-dir <agecheck-js/dist>` and pass the mock as the loader's
+`host`.
 
 ## License
 

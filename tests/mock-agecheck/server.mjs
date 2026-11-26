@@ -1,9 +1,13 @@
-// VENDORED from ConradKurth/navexa-agecheck-for-woocommerce tests/mock-agecheck/server.mjs
-// (main 1441628, file last changed in 295d9e89, 2026-11-15), unchanged below this header except the dropped shebang.
-// The brief (AMENDMENTS v2, B7) plans ONE mock engine in agecheck-js/mock/; on 2026-11-25 that
-// mock (tax-wt/ac-loader, uncommitted) serves only the hosted surface (embed page + status poll)
-// and is meant to be mounted inside a Connect mock like this one, so the plugin's tests vendor
-// this Connect mock. Re-sync when the shared mock serves the Connect RPCs.
+// PROVENANCE (two sources; keep this header when re-syncing):
+// - The Connect RPC mock below is VENDORED from ConradKurth/navexa-agecheck-for-woocommerce
+//   tests/mock-agecheck/server.mjs (main 1441628, file last changed in 295d9e89, 2026-11-15), unchanged except
+//   the dropped shebang and the embed bridge (bridge(), config embed, embedPages), which is ported from the same
+//   file on that repo's branch feat/1.1.0-modal (03cbe0b + b405a81, TAX-1874).
+// - The hosted surface in embed mode is the canonical shared mock (brief AMENDMENTS v2, B7):
+//   hosted-engine.mjs = tax repo agecheck-js/mock/server.mjs at main 9299ed34 (file last changed in 9acefdf4),
+//   byte for byte (sha256 pinned in server.test.mjs), mounted here through its createMockEngine().handle() seam.
+//   The shared mock serves only the hosted page, the status poll and /js/, not the Connect RPCs, so this
+//   Connect mock stays. Re-sync: copy that file unchanged and update the sha256 and the commit above.
 
 // Mock AgeCheck engine for plugin tests (wp-env integration and Playwright E2E).
 //
@@ -83,6 +87,20 @@
 //   POST    /v/<token>          decision=pass|fail: decides, then 303 to the signed return URL;
 //                               decision=identity|use_id on AWAITING_IDENTITY: the data match or the ID check
 //   GET     /v/<token>/status   the page's own poll (no CORS)
+//   GET     /v/<token>?embed=1  the embedded page of brief C1 v2 (TAX-1872), served by the shared mock of the
+//                               hosted page (hosted-engine.mjs: agecheck-js/mock/server.mjs, vendored unchanged)
+//                               through its createMockEngine().handle(): CSP frame-ancestors 'self' +
+//                               org.allowedOrigins, no COOP; posts {type:'navexa-agecheck', v:2, event:
+//                               ready|resize|decided|close_requested} to parent_origin (or the return URL's origin)
+//                               when allowed; a decision renders a done view in the frame, never the return URL;
+//                               "Continue on this device" opens the plain page. Bridge: the first embed GET of a
+//                               session token gets an engine session whose status IS this verification's (reads
+//                               and writes go to it, so a Pass in the frame decides it here: doc_only, or
+//                               data_verified for a data-match AWAITING_IDENTITY answer); the frame's POST back to
+//                               its own URL and the engine's own page and status requests go to the engine. config embed:
+//                               "serve" (default), "refuse" (frame-ancestors 'none') or "silent" (no messages).
+//   GET     /js/<file>          the engine's loader files, only when started with a loader directory
+//                               (--js-dir <dir> or MOCK_AGECHECK_JS_DIR, e.g. agecheck-js/dist); else 404
 //
 // Control endpoints for tests (never part of the engine):
 //   GET  /__mock/health    {ok: true}
@@ -91,22 +109,24 @@
 //                          confirmedRecipients, allowedOrigins), integrationInfo?: "served"|"absent",
 //                          links?: "on"|"off"|"absent" ("served" = "on"), reuse?: "on"|"off",
 //                          awaitingIdentity?: "served"|"absent", dataConsent?: "required"|"off",
-//                          keys?, createOutcome?, hostedBase?}
+//                          keys?, createOutcome?, hostedBase?, embed?: "serve"|"refuse"|"silent"}
 //   POST /__mock/faults    queue {rpc?: "*"|Rpc, status?, code?, message?, retryAfter?, delayMs?, times?}
 //   POST /__mock/verifications  update {id, status?, passClass?, consumed?}: decide a verification as the shopper would
 //   POST /__mock/decide    {id, status, passClass?}: the same, status required
-//   GET  /__mock/verifications  {verifications (no identity, no email), shipments, links (with returnUrl, revokedReason)}
+//   GET  /__mock/verifications  {verifications (no identity, no email), shipments, links (with returnUrl, revokedReason),
+//                          embedPages ({vid, parentOrigin} per embedded page GET, never the token)}
 //   GET  /__mock/requests  recorded calls: {rpc, key (fixture name or null), headers, body}; never the key itself
 //
-// Run: node tests/mock-agecheck/server.mjs [--port 8787] [--host 127.0.0.1]
-// (or MOCK_AGECHECK_PORT / MOCK_AGECHECK_HOST). Point the plugin at it with
-// define( 'NAVEXA_AGECHECK_API_URL', 'http://<host>:<port>' ) in wp-config.php.
+// Run: node tests/mock-agecheck/server.mjs [--port 8787] [--host 127.0.0.1] [--js-dir <dir>]
+// (or MOCK_AGECHECK_PORT / MOCK_AGECHECK_HOST / MOCK_AGECHECK_JS_DIR). Point the plugin at it with
+// the apiUrl option (the integration suite does: integration-tests/helpers/agecheck.ts).
 
 import http from "node:http"
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
+import { createMockEngine } from "./hosted-engine.mjs"
 
 export const SERVICE = "agecheck.v1.VerificationService"
 
@@ -218,6 +238,10 @@ function defaultState() {
     createOutcome: "needs_doc",
     // Base of hosted URLs; "" = the Host the request came in on.
     hostedBase: "",
+    // The embedded page (C1 v2): "serve", "refuse" (the browser refuses the frame) or "silent" (no messages).
+    embed: "serve",
+    // Embedded page GETs: {vid, parentOrigin} per request (never the token).
+    embedPages: [],
     faults: [],
     requests: [],
     verifications: new Map(),
@@ -876,8 +900,53 @@ ${step}
 /**
  * Creates the mock. Call listen(port, host) to start it; it resolves to the base URL.
  */
-export function createMockAgeCheck() {
+export function createMockAgeCheck({ jsDir = process.env.MOCK_AGECHECK_JS_DIR } = {}) {
   let state = defaultState()
+  // The shared mock of the hosted page, for embed mode. Its /js/ serves loader files from jsDir only
+  // (the storefront loads the loader from verify.navexa.co; this repo vendors no copy).
+  const engine = createMockEngine({ jsDir: jsDir ? path.resolve(jsDir) : path.join(here, "no-loader") })
+  // Session token -> the engine's session token for the same verification.
+  let embedLinks = new Map()
+  const engineToken = (token) => [...embedLinks.values()].includes(token)
+
+  /**
+   * Serves an embedded page (and the engine's own requests) through the
+   * shared mock; false when the plugin mock's own hosted surface answers.
+   */
+  function bridge(req, res, url) {
+    engine.state.config.allowedOrigins = [...(state.org.allowedOrigins ?? [])]
+    engine.state.config.embed = state.embed
+    if (url.pathname === "/hosted/v1/status") {
+      const bearer = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")
+      if (req.method === "OPTIONS" || !bearer || !engineToken(bearer[1])) return false
+      return engine.handle(req, res)
+    }
+    if (/^\/js\/[^/]+$/.test(url.pathname)) return engine.handle(req, res)
+    const page = /^\/v\/([^/]+)$/.exec(url.pathname)
+    if (!page) return false
+    if (engineToken(page[1])) return engine.handle(req, res)
+    const claims = readToken(page[1])
+    if (!claims) return false
+    // The embedded page's form has no action: it posts back to the frame's own URL.
+    if (url.searchParams.get("embed") !== "1" || (req.method !== "GET" && req.method !== "POST")) return false
+    const v = state.verifications.get(claims.vid)
+    if (!v) return false
+    let link = embedLinks.get(page[1])
+    if (!link) {
+      const session = engine.start(`http://${req.headers.host}`, claims.ru || "")
+      const shadow = engine.state.verifications.get(session.verificationId)
+      Object.defineProperty(shadow, "status", {
+        enumerable: true,
+        get: () => v.status,
+        set: (next) => decide(state, v, next, next === "passed" ? (v.status === "awaiting_identity" && v.dataAnswer === "match" ? "data_verified" : "doc_only") : undefined),
+      })
+      link = new URL(session.url).pathname.slice(3)
+      embedLinks.set(page[1], link)
+    }
+    if (req.method === "GET") state.embedPages.push({ vid: v.id, parentOrigin: url.searchParams.get("parent_origin") || "" })
+    req.url = `/v/${link}${url.search}`
+    return engine.handle(req, res)
+  }
 
   function keyFor(req) {
     const header = req.headers.authorization ?? ""
@@ -893,12 +962,14 @@ export function createMockAgeCheck() {
     if (req.method === "GET" && url.pathname === "/__mock/health") return sendJSON(res, 200, { ok: true })
     if (req.method === "GET" && url.pathname === "/__mock/requests") return sendJSON(res, 200, state.requests)
     if (req.method === "GET" && url.pathname === "/__mock/verifications") {
-      return sendJSON(res, 200, { verifications: [...state.verifications.values()], shipments: state.shipments, links: state.linkRows })
+      return sendJSON(res, 200, { verifications: [...state.verifications.values()], shipments: state.shipments, links: state.linkRows, embedPages: state.embedPages })
     }
     if (req.method !== "POST") return sendNotFound(res)
     const text = await readBody(req)
     if (url.pathname === "/__mock/reset") {
       state = defaultState()
+      engine.reset()
+      embedLinks = new Map()
       return sendJSON(res, 200, { ok: true })
     }
     const body = parseJSONObject(text)
@@ -921,6 +992,10 @@ export function createMockAgeCheck() {
           state.createOutcome = outcome
         }
         if (typeof body.hostedBase === "string") state.hostedBase = body.hostedBase.replace(/\/+$/, "")
+        if (body.embed !== undefined) {
+          if (!["serve", "refuse", "silent"].includes(body.embed)) return sendJSON(res, 400, { error: "embed: serve, refuse or silent" })
+          state.embed = body.embed
+        }
         return sendJSON(res, 200, { ok: true })
       case "/__mock/verifications":
       case "/__mock/decide": {
@@ -995,7 +1070,10 @@ export function createMockAgeCheck() {
     try {
       const url = new URL(req.url ?? "/", "http://mock.invalid")
       if (url.pathname.startsWith("/__mock/")) return await handleControl(req, res, url)
-      if (url.pathname === "/hosted/v1/status" || url.pathname.startsWith("/v/")) return await handleHosted(state, req, res, url)
+      if (url.pathname === "/hosted/v1/status" || url.pathname.startsWith("/v/") || url.pathname.startsWith("/js/")) {
+        if (bridge(req, res, url)) return
+        return await handleHosted(state, req, res, url)
+      }
       const prefix = `/${SERVICE}/`
       if (req.method === "POST" && url.pathname.startsWith(prefix)) {
         const rpc = url.pathname.slice(prefix.length)
@@ -1038,7 +1116,7 @@ function argValue(name) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(argValue("--port") ?? process.env.MOCK_AGECHECK_PORT ?? 8787)
   const host = argValue("--host") ?? process.env.MOCK_AGECHECK_HOST ?? "127.0.0.1"
-  const mock = createMockAgeCheck()
+  const mock = createMockAgeCheck({ jsDir: argValue("--js-dir") ?? process.env.MOCK_AGECHECK_JS_DIR })
   const url = await mock.listen(port, host)
   console.log(`mock-agecheck listening on ${url}`)
   const stop = () => mock.close().then(() => process.exit(0))

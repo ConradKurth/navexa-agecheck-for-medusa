@@ -1,9 +1,18 @@
-// VENDORED from ConradKurth/navexa-agecheck-for-woocommerce tests/mock-agecheck/server.test.mjs (main 1441628), unchanged below this header.
+// VENDORED from ConradKurth/navexa-agecheck-for-woocommerce tests/mock-agecheck/server.test.mjs (main 1441628), unchanged
+// below this header except the embed-mode tests, ported from that file on feat/1.1.0-modal (03cbe0b + b405a81, TAX-1874),
+// and the shared mock's provenance pin. See server.mjs for both sources.
 
 // Tests for the mock AgeCheck engine: node --test tests/mock-agecheck/
 import { test, before, after, beforeEach } from "node:test"
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { createMockAgeCheck, FIXTURE_KEYS, SERVICE } from "./server.mjs"
+
+// tax repo agecheck-js/mock/server.mjs at main 9299ed34, byte for byte (server.mjs header: re-sync).
+const HOSTED_ENGINE_SHA256 = "0edc57d2157adcce601ec12b36fb3e5b3513fd73425732b264a9423ca8d9c376"
 
 let mock
 let base
@@ -295,6 +304,97 @@ test("the stand-in hosted page decides and returns to the signed return URL", as
   assert.equal(post.headers.get("location"), "http://localhost:8888/?wc-api=navexa_agecheck_return&popup=1")
   const read = await (await call("GetVerification", { id: verification.id })).json()
   assert.equal(read.verification.status, "VERIFICATION_STATUS_PASSED")
+})
+
+test("hosted-engine.mjs is the shared mock, unchanged", () => {
+  const sha = createHash("sha256").update(readFileSync(new URL("./hosted-engine.mjs", import.meta.url))).digest("hex")
+  assert.equal(sha, HOSTED_ENGINE_SHA256, "re-sync it from agecheck-js/mock/server.mjs unchanged and update the pin")
+})
+
+test("embed mode: the shared hosted page in a frame for allowed origins, its decision decides the verification here", async () => {
+  const { verification } = await (await call("CreateVerification", createBody())).json()
+  const hosted = verification.hostedUrl.replace(/^http:\/\/[^/]+/, base)
+  const embedUrl = `${hosted}?embed=1&parent_origin=${encodeURIComponent("http://localhost:8888")}`
+  const page = await fetch(embedUrl)
+  assert.equal(page.status, 200)
+  assert.equal(page.headers.get("cross-origin-opener-policy"), null, "no COOP in a frame")
+  assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'self' http:\/\/localhost:8888 http:\/\/localhost:8889/)
+  const html = await page.text()
+  assert.match(html, /data-embed="1"/)
+  assert.match(html, /data-target-origin="http:\/\/localhost:8888"/, "posts to the allowed parent origin")
+  assert.match(html, /id="mock-handoff"/, "Continue on this device")
+
+  const first = await fetch(embedUrl)
+  assert.equal(first.status, 200, "the same session token serves again")
+  const plain = /id="mock-handoff" href="([^"]+)"/.exec(html)[1].replace(/&amp;/g, "&")
+  assert.ok(!plain.includes("embed=1") && !plain.includes("parent_origin"), "the hand-off link is the plain page")
+  const enginePath = new URL(plain).pathname
+  assert.notEqual(enginePath, new URL(hosted).pathname, "the engine's own session")
+  // The form has no action: it posts back to the frame's own URL.
+  assert.match(html, /<form method="post">/)
+  const post = await fetch(embedUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "decision=pass", redirect: "manual" })
+  assert.equal(post.status, 303)
+  assert.ok(post.headers.get("location").startsWith(enginePath), "a done view in the frame (same origin), never the return URL")
+  assert.ok(post.headers.get("location").includes("embed=1"))
+  const done = await (await fetch(`${base}${post.headers.get("location")}`)).text()
+  assert.match(done, /data-final="true"/)
+  assert.match(done, /data-status="passed"/)
+  const read = await (await call("GetVerification", { id: verification.id })).json()
+  assert.equal(read.verification.status, "VERIFICATION_STATUS_PASSED")
+  assert.equal(read.verification.passClass, "PASS_CLASS_DOC_ONLY")
+  const recorded = await (await fetch(`${base}/__mock/verifications`)).json()
+  assert.deepEqual(recorded.embedPages.map((p) => p.parentOrigin), ["http://localhost:8888", "http://localhost:8888"])
+})
+
+test("embed mode: an origin not allowed gets no target, refuse sets frame-ancestors 'none', an out-of-band decision shows", async () => {
+  const { verification } = await (await call("CreateVerification", createBody())).json()
+  const hosted = verification.hostedUrl.replace(/^http:\/\/[^/]+/, base)
+  await control("config", { org: { allowedOrigins: [] } })
+  const other = await (await fetch(`${hosted}?embed=1&parent_origin=${encodeURIComponent("https://evil.example")}`)).text()
+  assert.match(other, /data-target-origin=""/, "neither the parent nor the return URL's origin is allowed: no messages")
+  await control("config", { org: { allowedOrigins: ["http://localhost:8888"] } })
+  const fallback = await (await fetch(`${hosted}?embed=1&parent_origin=${encodeURIComponent("https://evil.example")}`)).text()
+  assert.match(fallback, /data-target-origin="http:\/\/localhost:8888"/, "falls back to the return URL's origin")
+  await control("config", { embed: "refuse" })
+  const refused = await fetch(`${hosted}?embed=1`)
+  assert.match(refused.headers.get("content-security-policy"), /frame-ancestors 'none'/)
+  await control("decide", { id: verification.id, status: "failed" })
+  const decided = await (await fetch(`${hosted}?embed=1`)).text()
+  assert.match(decided, /data-status="failed"/)
+  const bad = await fetch(`${base}/__mock/config`, { method: "POST", body: JSON.stringify({ embed: "maybe" }) })
+  assert.equal(bad.status, 400)
+})
+
+test("embed mode: the engine's status poll reads the verification; the plain page is still the plugin mock's own", async () => {
+  const { verification } = await (await call("CreateVerification", createBody())).json()
+  const hosted = verification.hostedUrl.replace(/^http:\/\/[^/]+/, base)
+  const html = await (await fetch(`${hosted}?embed=1`)).text()
+  const engineToken = new URL(/id="mock-handoff" href="([^"]+)"/.exec(html)[1].replace(/&amp;/g, "&")).pathname.slice(3)
+  const poll = await fetch(`${base}/hosted/v1/status`, { headers: { Authorization: `Bearer ${engineToken}` } })
+  assert.deepEqual(await poll.json(), { status: "needs_doc" })
+  await control("decide", { id: verification.id, status: "passed" })
+  assert.deepEqual(await (await fetch(`${base}/hosted/v1/status`, { headers: { Authorization: `Bearer ${engineToken}` } })).json(), { status: "passed" })
+  const plain = await fetch(hosted)
+  assert.equal(plain.headers.get("cross-origin-opener-policy"), "same-origin", "the plugin mock's stand-in page (COOP like Didit)")
+})
+
+test("embed mode: /js/ serves loader files only from a configured directory", async () => {
+  const none = await fetch(`${base}/js/agecheck-1.0.1.js`)
+  assert.equal(none.status, 404, "no loader directory: nothing to serve")
+  assert.equal(none.headers.get("access-control-allow-origin"), "*")
+  const dir = mkdtempSync(path.join(tmpdir(), "mock-js-"))
+  writeFileSync(path.join(dir, "agecheck-1.0.1.js"), "/*! loader */")
+  const withDir = createMockAgeCheck({ jsDir: dir })
+  const origin = await withDir.listen(0, "127.0.0.1")
+  try {
+    const res = await fetch(`${origin}/js/agecheck-1.0.1.js`)
+    assert.equal(res.status, 200)
+    assert.equal(await res.text(), "/*! loader */")
+    assert.equal((await fetch(`${origin}/js/other.js`)).status, 404, "only loader file names")
+  } finally {
+    await withDir.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("createOutcome and hostedBase config", async () => {
