@@ -3,7 +3,7 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-11-26)
 
 First release. Requires Medusa `^2.22.0` and Node 20 or newer. CI runs Medusa 2.22.2 (pinned) and
 the current `latest` (2.23.1 on 2026-11-26, with its React 19 admin).
