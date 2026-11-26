@@ -129,3 +129,19 @@ describe("verificationVerdict and freshness", () => {
     expect(passIsFresh({ decidedAt: "2026-11-25T11:00:00Z", clearableUntil: "2026-11-25T11:30:00Z" }, null, now)).toBe(false)
   })
 })
+
+describe("the cart stamp", () => {
+  // Imported here so the stamp's merge-patch shape (Medusa's mergeMetadata deletes keys sent as "") is pinned.
+  const { stampIsCurrent, stampPatch, stampedMetadata } = require("../cart-stamp") as typeof import("../cart-stamp")
+  it("sets agecheck_status held and deletes every other agecheck_* key, leaving the shopper's keys", () => {
+    const current = { gift: true, agecheck_verification_id: "acv_old", agecheck_identity_mac: "m" }
+    expect(stampPatch(current, true)).toEqual({ agecheck_verification_id: "", agecheck_identity_mac: "", agecheck_status: "held" })
+    expect(stampedMetadata(current, true)).toEqual({ gift: true, agecheck_status: "held" })
+    expect(stampPatch({ agecheck_status: "held", gift: 1 }, false)).toEqual({ agecheck_status: "" })
+  })
+  it("is a no-op when the stamp is current (so the cart subscriber never loops)", () => {
+    expect(stampIsCurrent({ agecheck_status: "held", gift: 1 }, true)).toBe(true)
+    expect(stampIsCurrent({ agecheck_status: "held", agecheck_x: 1 }, true)).toBe(false)
+    expect(stampIsCurrent({ gift: 1 }, false)).toBe(true)
+  })
+})
