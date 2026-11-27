@@ -311,7 +311,8 @@ keep working. Other keys: `agecheck_verification_id`, `agecheck_reason`, `ageche
 Which orders are guarded: every order the store takes, except exempt sales channels, cartless
 orders that match `exemptMetadata`, all-pickup orders (`exemptPickup`), cartless orders with
 `staffOrders: "exempt"`, and orders older than the plugin's install. While `mode` is `"off"`, no
-order is held; the mode an order was placed in is never recorded, so an order placed while off is
+new order is held (orders already on the AgeCheck track stay held and keep being processed); the
+mode an order was placed in is never recorded, so an order placed while off is
 guarded like any other once checks are back on (see the next section). An order that carries an
 `agecheck_*` key stays guarded whatever the settings say later: changing settings never releases a
 held order.
