@@ -4,6 +4,9 @@ jest.mock("@medusajs/medusa/core-flows", () => ({
 }))
 
 import { EventEmitter } from "events"
+import { MedusaError } from "@medusajs/framework/utils"
+import type { OffMarkStore } from "../deps"
+import { orderHoldState } from "../fulfilment"
 import { adminDraftOrderGuard, adminOrderUpdateGuard, draftConvertOffMark, fulfilmentGuard, storeCartGuard } from "../guards"
 import {
   alertUntrackedOrders,
@@ -206,6 +209,7 @@ describe("only a process in mode off writes a mark", () => {
         return keys.filter((k) => rows.has(k)).map((k) => ({ id: `acst_${k}`, key: k, value: rows.get(k) }))
       })
       svc.createSettings = jest.fn(async ({ key, value }: { key: string; value: string }) => void rows.set(key, value))
+      svc.updateSettings = jest.fn(async ({ id, value }: { id: string; value: string }) => void rows.set(id.slice("acst_".length), value))
       svc.deleteSettings = jest.fn(async () => undefined)
       return { svc, rows, marks: svc.offMarkStore() }
     }
@@ -215,11 +219,13 @@ describe("only a process in mode off writes a mark", () => {
       await expect(marks.writeOrder("order_01", mark)).rejects.toThrow(/only a process with mode "off"/)
       await expect(marks.writeCart("cart_01", mark)).rejects.toThrow(/only a process with mode "off"/)
       expect(svc.putSetting_).not.toHaveBeenCalled()
-      // Recording that it saw the cart is what an on process does at checkout; the first row stays.
+      // Recording that it saw the cart is what an on process does at checkout: one row, which a
+      // repeat rewrites (its updated_at is the sweep's clock).
       await marks.markCartSeenOn("cart_01", newOnSeen(mode, NOW))
       await marks.markCartSeenOn("cart_01", newOnSeen(mode, new Date(NOW.getTime() + 1000)))
       expect(svc.createSettings).toHaveBeenCalledTimes(1)
-      expect(JSON.parse(rows.get(ON_SEEN_KEY.cart("cart_01"))!)).toEqual({ v: 1, mode, boot_id: BOOT_ID, at: NOW.toISOString() })
+      expect(svc.updateSettings).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(rows.get(ON_SEEN_KEY.cart("cart_01"))!)).toEqual({ v: 1, mode, boot_id: BOOT_ID, at: new Date(NOW.getTime() + 1000).toISOString() })
       expect(await marks.find("order_01", "cart_01")).toEqual({ order: undefined, cart: checkoutMark(), cartSeenOn: rows.get(ON_SEEN_KEY.cart("cart_01")) })
       expect(svc.listSettings).toHaveBeenLastCalledWith({ key: [OFF_MARK_KEY.order("order_01"), OFF_MARK_KEY.cart("cart_01"), ON_SEEN_KEY.cart("cart_01")] }, { take: 3 })
     }
@@ -261,6 +267,88 @@ describe("only a process in mode off writes a mark", () => {
       throw new Error("db down")
     })
     await expect(svc.offMarkStore().markCartSeenOn("cart_02", newOnSeen("after-payment", NOW))).rejects.toThrow("db down")
+  })
+
+  /** The module service over an in-memory settings table, rows keyed by id (as the module stores them). */
+  function moduleStore(mode: "pre-payment" | "after-payment" = "pre-payment") {
+    const svc = Object.create(NavexaAgeCheckModuleService.prototype)
+    svc.options_ = resolveOptions({ startApiKey: LIVE_START, fulfillmentApiKey: LIVE_FULFIL, returnUrl: "https://shop.example/checkout", mode })
+    let n = 0
+    const table = new Map<string, { id: string; key: string; value: string }>()
+    const byKey = (key: string) => [...table.values()].find((r) => r.key === key)
+    svc.listSettings = jest.fn(async (filter: { key?: string; id?: string[] }) => {
+      if (filter.id) return filter.id.filter((id) => table.has(id)).map((id) => ({ id }))
+      const row = byKey(filter.key!)
+      return row ? [{ ...row }] : []
+    })
+    svc.createSettings = jest.fn(async ({ key, value }: { key: string; value: string }) => {
+      if (byKey(key)) throw new Error('duplicate key value violates unique constraint "IDX_navexa_agecheck_setting_key"')
+      const id = `acst_${++n}`
+      table.set(id, { id, key, value })
+    })
+    svc.updateSettings = jest.fn(async ({ id, value }: { id: string; value: string }) => {
+      const row = table.get(id)
+      if (!row) throw new MedusaError(MedusaError.Types.NOT_FOUND, `Setting with id "${id}" not found`)
+      row.value = value
+    })
+    return { svc, table, byKey, marks: svc.offMarkStore() as OffMarkStore }
+  }
+
+  it("the module's store rewrites a cart's on_seen row on a repeat, and inserts a new one when the sweep deleted it between the read and the write", async () => {
+    const { svc, table, byKey, marks } = moduleStore()
+    const key = ON_SEEN_KEY.cart("cart_01")
+    await marks.markCartSeenOn("cart_01", newOnSeen("pre-payment", NOW))
+    const later = new Date(NOW.getTime() + 60e3)
+    await marks.markCartSeenOn("cart_01", newOnSeen("pre-payment", later))
+    expect(table.size).toBe(1)
+    expect(JSON.parse(byKey(key)!.value).at).toBe(later.toISOString())
+    // The sweep deletes the row after this process read it: the update finds no row, so it inserts.
+    const read = svc.listSettings.getMockImplementation()!
+    svc.listSettings.mockImplementationOnce(async (filter: any) => {
+      const rows = await read(filter)
+      table.delete(byKey(key)!.id)
+      return rows
+    })
+    const latest = new Date(NOW.getTime() + 120e3)
+    await marks.markCartSeenOn("cart_01", newOnSeen("pre-payment", latest))
+    expect(JSON.parse(byKey(key)!.value).at).toBe(latest.toISOString())
+    // The same when the row goes after the update's own read (the update then changes no row).
+    svc.updateSettings.mockImplementationOnce(async ({ id }: { id: string }) => void table.delete(id))
+    await marks.markCartSeenOn("cart_01", newOnSeen("pre-payment", NOW))
+    expect(byKey(key)).toBeDefined()
+    // Any other update error refuses (the hook then refuses the cart).
+    svc.updateSettings.mockRejectedValueOnce(new Error("db down"))
+    await expect(marks.markCartSeenOn("cart_01", newOnSeen("pre-payment", NOW))).rejects.toThrow("db down")
+  })
+
+  it("the module's sweep deletes each expired cart's off mark before its on_seen row, and keeps a row rewritten since its read", async () => {
+    const svc = Object.create(NavexaAgeCheckModuleService.prototype)
+    svc.options_ = resolveOptions({ startApiKey: LIVE_START, fulfillmentApiKey: LIVE_FULFIL, returnUrl: "https://shop.example/checkout", mode: "pre-payment" })
+    const calls: unknown[] = []
+    svc.listSettings = jest.fn(async (filter: any) =>
+      filter.id
+        ? [{ id: "acst_2" }] // a process with checks on rewrote cart_02's row after the read: the delete's own age check kept it
+        : [
+            { id: "acst_1", key: ON_SEEN_KEY.cart("cart_01") },
+            { id: "acst_2", key: ON_SEEN_KEY.cart("cart_02") },
+          ]
+    )
+    svc.deleteSettings = jest.fn(async (selector: unknown) => void calls.push(selector))
+    const before = new Date(NOW.getTime() - ON_SEEN_TTL_DAYS * 86400e3)
+    expect(await svc.offMarkStore().deleteSeenOlderThan(before)).toBe(1)
+    expect(svc.listSettings).toHaveBeenNthCalledWith(1, { key: { $like: "on\\_seen:%" }, updated_at: { $lt: before } }, { select: ["id", "key"], take: 500 })
+    expect(calls).toEqual([{ key: [OFF_MARK_KEY.cart("cart_01"), OFF_MARK_KEY.cart("cart_02")] }, { id: ["acst_1", "acst_2"], updated_at: { $lt: before } }])
+    // The marks cannot be deleted: no on_seen row goes (it keeps voiding them); the sweep counts an error.
+    svc.deleteSettings = jest.fn(async () => {
+      throw new Error("db down")
+    })
+    await expect(svc.offMarkStore().deleteSeenOlderThan(before)).rejects.toThrow("db down")
+    expect(svc.deleteSettings).toHaveBeenCalledTimes(1)
+    // Nothing expired: nothing deleted.
+    svc.listSettings = jest.fn(async () => [])
+    svc.deleteSettings = jest.fn()
+    expect(await svc.offMarkStore().deleteSeenOlderThan(before)).toBe(0)
+    expect(svc.deleteSettings).not.toHaveBeenCalled()
   })
 
   function hookEnv(mode: "off" | "pre-payment" | "after-payment") {
@@ -448,6 +536,69 @@ describe("processes in different modes completing one cart (a rolling restart; M
     expect(await alertUntrackedOrders(env.container, fixed.deps, pg, later)).toEqual({ scanned: 1, alerted: 1, error: 0 })
     expect(env.alerts()).toEqual([expect.objectContaining({ reason: "untracked_order", order_id: "order_01" })])
     expect(table.has(UNTRACKED_ALERTED_KEY("order_01"))).toBe(true)
+  })
+
+  const DAY = 86400e3
+  const REFUSED = "This order has not been age-verified. Please confirm you are 21 or older and try again."
+  const seenAt = (table: Map<string, string>) => new Date(JSON.parse(table.get(ON_SEEN_KEY.cart("cart_01"))!).at).getTime()
+  /** The order an off worker places from cart_01 right after its mark, and a container that serves it to the guards. */
+  function placedAfterMark(table: Map<string, string>, deps: ReturnType<typeof processOf>["deps"]) {
+    const order = untracked({ created_at: new Date(markAt(table) + 1000).toISOString() })
+    const env = fakeContainer([order], { carts: [checkoutCart()] })
+    env.registry.navexa_agecheck = { deps: () => deps }
+    return { order, env }
+  }
+  const HELD = { guarded: true, tracked: false, staffOrder: false }
+
+  it("a cart a pre-payment server refused and an off worker completed stays held when the sweep deletes its on_seen row: the cart's mark goes first", async () => {
+    const table = new Map<string, string>()
+    const server = processOf("pre-payment", table)
+    const worker = processOf("off", table)
+    expect(await server.complete()).toBe(REFUSED)
+    expect(await worker.complete()).toBe("ok")
+    const { order, env } = placedAfterMark(table, server.deps)
+    const sweep = (at: number, rows: ScanRow[] = []) => sweepHeldOrders(env.container, server.deps, pgOver(rows), new Date(at))
+    // Day 29: the row stays.
+    expect(await sweep(seenAt(table) + (ON_SEEN_TTL_DAYS - 1) * DAY)).toMatchObject({ error: 0, on_seen_deleted: 0 })
+    expect(await orderRequirement(env.container, server.deps, order)).toEqual(HELD)
+    // Day 31: the row goes, and the cart's mark with it (before it).
+    expect(await sweep(seenAt(table) + (ON_SEEN_TTL_DAYS + 1) * DAY)).toMatchObject({ error: 0, on_seen_deleted: 1 })
+    expect(table.has(ON_SEEN_KEY.cart("cart_01"))).toBe(false)
+    expect(table.has(OFF_MARK_KEY.cart("cart_01"))).toBe(false)
+    // The order is still held: not exempt, not cleared, the fulfilment block refuses it, the panel calls it untracked.
+    expect(await orderRequirement(env.container, server.deps, order)).toEqual(HELD)
+    expect(await orderHoldState(env.container, server.deps, "order_01")).toEqual({ cleared: false, status: "held", reason: null, guarded: true })
+    const blocked = await call(fulfilmentGuard, env.container, "/admin/orders/order_01/fulfillments", { id: "order_01" })
+    expect(blocked.res.statusCode).toBe(409)
+    expect(blocked.res.body).toMatchObject({ code: "agecheck_held", status: "held" })
+    expect(await attachAndRelease(env.container, "order_01", "sweep", { deps: server.deps })).toBe("pending")
+    // The deletion came before the untracked scan reached the order: the next scan still alerts it.
+    const scan = fakeContainer([untracked({ created_at: order.created_at })])
+    const at = new Date(new Date(order.created_at as string).getTime() + 32 * DAY)
+    expect(await alertUntrackedOrders(scan.container, server.deps, pgOver([scanRow(order)]), at)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(scan.alerts()).toEqual([expect.objectContaining({ reason: "untracked_order", order_id: "order_01" })])
+  })
+
+  it("the sweep counts 30 days from the cart's last sighting by a process with checks on, not its first", async () => {
+    const table = new Map<string, string>()
+    const server = processOf("pre-payment", table)
+    const worker = processOf("off", table)
+    // First refused 29 days ago (the first row), refused again now, then completed by an off worker.
+    await recordCartSeenOn(server.deps, "cart_01", new Date(Date.now() - (ON_SEEN_TTL_DAYS - 1) * DAY))
+    expect(await server.complete()).toBe(REFUSED)
+    expect(await worker.complete()).toBe("ok")
+    const { order, env } = placedAfterMark(table, server.deps)
+    expect(seenAt(table)).toBeGreaterThan(Date.now() - 60e3)
+    // Two days on, 31 days after the first sighting: the row stays (it was rewritten now), so does the hold.
+    const sweep = (at: number) => sweepHeldOrders(env.container, server.deps, pgOver([]), new Date(at))
+    expect(await sweep(Date.now() + 2 * DAY)).toMatchObject({ error: 0, on_seen_deleted: 0 })
+    expect(table.has(OFF_MARK_KEY.cart("cart_01"))).toBe(true)
+    expect(await orderRequirement(env.container, server.deps, order)).toEqual(HELD)
+    // 31 days after the last sighting: row and mark go, and the order is still held.
+    expect(await sweep(seenAt(table) + (ON_SEEN_TTL_DAYS + 1) * DAY)).toMatchObject({ error: 0, on_seen_deleted: 1 })
+    expect(table.has(OFF_MARK_KEY.cart("cart_01"))).toBe(false)
+    expect(await orderRequirement(env.container, server.deps, order)).toEqual(HELD)
+    expect((await orderHoldState(env.container, server.deps, "order_01"))?.cleared).toBe(false)
   })
 
   it("an off process alone (every process off, then on) still exempts the order it placed", async () => {
@@ -675,16 +826,26 @@ describe("alertUntrackedOrders (release sweep)", () => {
     expect(settings.size).toBe(0)
   })
 
-  it("the sweep deletes on_seen rows older than ON_SEEN_TTL_DAYS and keeps newer ones", async () => {
+  it("the sweep deletes on_seen rows last written more than ON_SEEN_TTL_DAYS ago, each with its cart's off mark, and keeps newer ones", async () => {
     const e = fakeContainer([])
     const { deps, settings } = fakeDeps(fakeAgeCheck().client)
     const day = 86400e3
     settings.set(ON_SEEN_KEY.cart("cart_old"), JSON.stringify(newOnSeen("pre-payment", new Date(NOW.getTime() - (ON_SEEN_TTL_DAYS + 1) * day))))
     settings.set(ON_SEEN_KEY.cart("cart_new"), JSON.stringify(newOnSeen("pre-payment", new Date(NOW.getTime() - (ON_SEEN_TTL_DAYS - 1) * day))))
+    for (const cart of ["cart_old", "cart_new", "cart_unseen"]) settings.set(OFF_MARK_KEY.cart(cart), checkoutMark({ cart_id: cart }))
+    settings.set(OFF_MARK_KEY.order("order_09"), draftMark("order_09"))
     const counts = await sweepHeldOrders(e.container, deps, pgOver([]), NOW)
     expect(counts).toMatchObject({ error: 0, on_seen_deleted: 1 })
     expect(settings.has(ON_SEEN_KEY.cart("cart_old"))).toBe(false)
+    expect(settings.has(OFF_MARK_KEY.cart("cart_old"))).toBe(false)
     expect(settings.has(ON_SEEN_KEY.cart("cart_new"))).toBe(true)
+    // A mark whose cart's row stays, a mark on a cart no process with checks on saw, a draft's mark: kept.
+    expect(settings.has(OFF_MARK_KEY.cart("cart_new"))).toBe(true)
+    expect(settings.has(OFF_MARK_KEY.cart("cart_unseen"))).toBe(true)
+    expect(settings.has(OFF_MARK_KEY.order("order_09"))).toBe(true)
+    // The mark store fails: the sweep counts an error and carries on.
+    jest.spyOn(deps.offMarks!, "deleteSeenOlderThan").mockRejectedValueOnce(new Error("db down"))
+    expect(await sweepHeldOrders(e.container, deps, pgOver([]), NOW)).toMatchObject({ error: 1 })
     expect(ON_SEEN_TTL_DAYS).toBe(CART_CHECK_TTL_DAYS)
   })
 })

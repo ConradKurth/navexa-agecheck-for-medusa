@@ -1,4 +1,4 @@
-import { MedusaService } from "@medusajs/framework/utils"
+import { MedusaError, MedusaService } from "@medusajs/framework/utils"
 import { createAgeCheckClient, type AgeCheckClient } from "../../lib/client"
 import type { AgeCheckDeps, CartCheckPatch, CartCheckRow, KeyKind, OffMarkStore, UntrackedAlertStore } from "../../lib/deps"
 import { OFF_MARK_KEY, ON_SEEN_KEY, ON_SEEN_PREFIX, reservedSettingError, UNTRACKED_ALERTED_KEY, type OffMark } from "../../lib/off-marks"
@@ -133,7 +133,10 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
   /**
    * Off marks and on_seen rows (lib/off-marks.ts) as rows of the settings table: no migration, and a
    * table no core route, metadata or import writes. Only a process running with mode "off" may write
-   * a mark; only a process running with another mode may write an on_seen row.
+   * a mark; only a process running with another mode may write an on_seen row. An on_seen row's
+   * updated_at is the last time a process with checks on saw the cart; the sweep deletes the row
+   * ON_SEEN_TTL_DAYS after that, and the cart's off mark before it, so a mark the row voided never
+   * counts again.
    */
   offMarkStore(): OffMarkStore {
     const write = async (key: string, mark: OffMark) => {
@@ -155,14 +158,41 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
       writeCart: (cartId, mark) => write(OFF_MARK_KEY.cart(cartId), mark),
       markCartSeenOn: async (cartId, seen) => {
         if (this.options_.mode === "off") throw new Error(`agecheck: a process with mode "off" never records an on_seen row`)
-        await this.insertSetting_(ON_SEEN_KEY.cart(cartId), JSON.stringify(seen))
+        const key = ON_SEEN_KEY.cart(cartId)
+        const value = JSON.stringify(seen)
+        // A row there already is rewritten, which moves its updated_at (the sweep's clock) to now.
+        const [row] = (await this.listSettings({ key }, { take: 1, select: ["id"] })) as Array<{ id: string }>
+        if (row) {
+          try {
+            await this.updateSettings({ id: row.id, value })
+          } catch (err) {
+            // The sweep deleted the row after the read: a new one is inserted below.
+            if ((err as { type?: unknown })?.type !== MedusaError.Types.NOT_FOUND) throw err
+          }
+        }
+        // Any row with the key now is a fresh one (this write, or another process's insert). None is
+        // there only when the sweep deleted it between the read and the write: insert one.
+        await this.insertSetting_(key, value)
       },
       deleteSeenOlderThan: async (before) => {
         // "_" is a LIKE wildcard: escaped, so only on_seen: keys match.
         const like = `${ON_SEEN_PREFIX.replace(/_/g, "\\_")}%`
-        const rows = (await this.listSettings({ key: { $like: like }, created_at: { $lt: before } } as any, { select: ["id"], take: 500 })) as Array<{ id: string }>
-        if (rows.length) await this.deleteSettings(rows.map((r) => r.id))
-        return rows.length
+        const rows = (await this.listSettings({ key: { $like: like }, updated_at: { $lt: before } } as any, { select: ["id", "key"], take: 500 })) as Array<{
+          id: string
+          key: string
+        }>
+        if (!rows.length) return 0
+        // Each cart's off mark goes first: a mark the row voided stays void (its order stays guarded),
+        // also when the sweep stops between the two deletes.
+        const cartPrefix = ON_SEEN_KEY.cart("")
+        const markKeys = rows.filter((r) => r.key.startsWith(cartPrefix)).map((r) => OFF_MARK_KEY.cart(r.key.slice(cartPrefix.length)))
+        if (markKeys.length) await this.deleteSettings({ key: markKeys } as any)
+        // The age is checked again by the delete itself: a row a process with checks on rewrote since
+        // the read stays.
+        const ids = rows.map((r) => r.id)
+        await this.deleteSettings({ id: ids, updated_at: { $lt: before } } as any)
+        const left = (await this.listSettings({ id: ids }, { select: ["id"], take: ids.length })) as Array<{ id: string }>
+        return ids.length - left.length
       },
     }
   }

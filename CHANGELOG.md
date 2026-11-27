@@ -21,8 +21,9 @@ All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin
   from the payment webhook. A checkout mark counts only for an order created after it, within 10
   minutes. An untracked order with a valid mark is exempt (reason `placed_while_off`); the order
   panel warns that it was never age-verified. The `order.placed` subscriber writes no mark: the
-  worker that runs it is not always the process that placed the order. The sweep deletes
-  `on_seen` rows after 30 days.
+  worker that runs it is not always the process that placed the order. Each later check of the
+  cart rewrites its `on_seen` row; the release sweep deletes the row 30 days after the last one, and
+  deletes the cart's mark first, so a mark the row voided never counts again.
 - An order without a valid mark stays held, as before (a crash, a host without the validate hook, a
   cart a process with checks on had seen, a draft converted outside the plugin's route, an order
   created around every workflow). It is no longer stranded silently: the release sweep emits one

@@ -14,7 +14,9 @@
 // a cart a process with checks on has seen: processes in different modes (a rolling restart, a
 // stray off worker) can complete the same cart, and Medusa's default in-memory lock does not
 // serialize completions across processes, so the mark cannot tell which completion placed the
-// order. Such an order stays held (and alerted) instead. The order.placed subscriber writes no mark:
+// order. Such an order stays held (and alerted) instead, for good: each sighting rewrites the cart's
+// on_seen row, and the release sweep deletes it only 30 days after the last one, deleting the cart's
+// mark first, so a voided mark never counts again. The order.placed subscriber writes no mark:
 // the worker that consumes the event is not always the process that placed the order. Marks and
 // on_seen rows live in the plugin's own table (navexa_agecheck_setting), which no core route, no
 // cart or order metadata and no import reaches; the generic setting writer refuses their prefixes.
@@ -40,7 +42,7 @@ export type OffMark = {
   order_id?: string
 }
 
-/** What an on_seen:cart:<id> row holds: which process with checks on saw the cart, and when. Only its presence counts. */
+/** What an on_seen:cart:<id> row holds: which process with checks on last saw the cart, and when. Only its presence counts. */
 export type OnSeen = {
   v: 1
   mode: "pre-payment" | "after-payment"

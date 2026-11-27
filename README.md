@@ -371,9 +371,11 @@ The mark records the mode, the process's boot id and the time. It lives in the p
 and no import can write. A process running in another mode never writes a mark. At checkout, before
 it decides, it records that it saw the cart (key `on_seen:cart:<id>`, written whether it refuses or
 admits the cart, and only by a process whose mode is not `"off"`). From then on no mark on that
-cart exempts an order: the plugin cannot tell which process placed it. The sweep deletes these rows
-after 30 days. The `order.placed` subscriber writes no mark: the worker that runs it is not always
-the process that placed the order.
+cart exempts an order: the plugin cannot tell which process placed it. Each later check of the cart
+rewrites the row. The release sweep deletes it 30 days after the cart was last checked, and deletes
+the cart's mark first, so that mark never counts again and the order stays held. The
+`order.placed` subscriber writes no mark: the worker that runs it is not always the process that
+placed the order.
 
 When the mode is back on, an order with no `agecheck_*` key and a valid mark is exempt (reason
 `placed_while_off`). It ships without AgeCheck, and the order panel warns that it was never

@@ -6,7 +6,8 @@ import { model } from "@medusajs/framework/utils"
  * cursor and its untracked_alerted:<order id> rows (one per alerted order), one
  * placed_while_off:order:<id> or placed_while_off:cart:<id> row per order placed while mode was
  * "off", and one on_seen:cart:<id> row per cart a process with checks on checked at completion
- * (lib/off-marks.ts; deleted after 30 days).
+ * (lib/off-marks.ts; deleted 30 days after its updated_at, the cart's last sighting, together with
+ * the cart's off mark).
  */
 const Setting = model.define("navexa_agecheck_setting", {
   id: model.id({ prefix: "acst" }).primaryKey(),

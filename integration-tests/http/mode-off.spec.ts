@@ -7,8 +7,9 @@
 // held (they ship, the release run leaves them alone, the panel warns they were never verified);
 // an order an on process placed without a mark stays held, raises one untracked_order alert and
 // shows the Retry clearance hint; an on checkout records that it saw the cart, which voids a mark an
-// off process left on it; a draft converted in mode off by host code (no route, so no mark) after
-// the sweep's scan passed its creation is still alerted, once.
+// off process left on it, also after the sweep deletes the cart's on_seen row 30 days on; a draft
+// converted in mode off by host code (no route, so no mark) after the sweep's scan passed its
+// creation is still alerted, once.
 process.env.AGECHECK_FIXTURE_MODE = "pre-payment"
 
 import { mkdtempSync, readFileSync, rmSync } from "fs"
@@ -18,8 +19,9 @@ import axios from "axios"
 import { Client } from "pg"
 import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
-import { agecheckDeps, attachAndRelease } from "@navexa/agecheck-medusa"
+import { agecheckDeps, attachAndRelease, orderHoldState } from "@navexa/agecheck-medusa"
 import { sweepHeldOrders, UNTRACKED_ORDERS_SQL } from "../../src/lib/jobs"
+import { validOffMark } from "../../src/lib/off-marks"
 import {
   ADDRESS,
   adminHeaders,
@@ -280,24 +282,71 @@ medusaIntegrationTestRunner({
       expect((await api.get(`/admin/orders/${orderId}/agecheck`, admin())).data).toMatchObject({ placed_while_off: false, agecheck: { guarded: true } })
     })
 
-    it("on_seen rows in Postgres: two processes recording one cart at once leave one row; the sweep deletes rows older than 30 days and no other row", async () => {
+    it("on_seen rows in Postgres: one row per cart (two processes at once leave one), a repeat moves its time; the sweep deletes rows last written more than 30 days ago, each cart's mark first, and no other row", async () => {
       const container = getContainer()
       const deps = agecheckDeps(container)
       const seen = (at: string) => ({ v: 1 as const, mode: "pre-payment" as const, boot_id: "a-process", at })
       // Both read "no row" and insert; the unique index refuses one insert, which is no error.
       await Promise.all([deps.offMarks!.markCartSeenOn("cart_race", seen("2026-11-26T00:00:00.000Z")), deps.offMarks!.markCartSeenOn("cart_race", seen("2026-11-26T00:00:01.000Z"))])
       expect(await sql(DB, `select key from navexa_agecheck_setting where key = 'on_seen:cart:cart_race' and deleted_at is null`)).toHaveLength(1)
-      await sql(DB, `insert into navexa_agecheck_setting (id, key, value, created_at) values ($1, $2, '{}', now() - interval '31 days'), ($3, $4, '{}', now() - interval '31 days')`, [
-        "acst_old_seen",
-        "on_seen:cart:cart_old",
-        "acst_not_seen",
-        "onXseen:cart:cart_old",
-      ])
+      const old = `now() - interval '31 days'`
+      const mark = (cartId: string) => JSON.stringify({ v: 1, mode: "off", boot_id: "an-off-process", at: new Date().toISOString(), source: "checkout", cart_id: cartId })
+      await sql(
+        DB,
+        `insert into navexa_agecheck_setting (id, key, value, created_at, updated_at) values
+          ('acst_old_seen', 'on_seen:cart:cart_old', '{}', ${old}, ${old}),
+          ('acst_not_seen', 'onXseen:cart:cart_old', '{}', ${old}, ${old}),
+          ('acst_seen_again', 'on_seen:cart:cart_again', '{}', ${old}, ${old}),
+          ('acst_old_mark', 'placed_while_off:cart:cart_old', $1, ${old}, ${old}),
+          ('acst_again_mark', 'placed_while_off:cart:cart_again', $2, ${old}, ${old}),
+          ('acst_unseen_mark', 'placed_while_off:cart:cart_unseen', $3, ${old}, ${old})`,
+        [mark("cart_old"), mark("cart_again"), mark("cart_unseen")]
+      )
+      // A process with checks on checks cart_again again: the row is rewritten, so its 30 days start over.
+      await deps.offMarks!.markCartSeenOn("cart_again", seen(new Date().toISOString()))
+      const [again] = await sql<{ fresh: boolean; created: boolean }>(
+        DB,
+        `select updated_at > now() - interval '1 minute' as fresh, created_at < now() - interval '30 days' as created from navexa_agecheck_setting where key = 'on_seen:cart:cart_again'`
+      )
+      expect(again).toEqual({ fresh: true, created: true })
       const counts = await sweepHeldOrders(container, deps, container.resolve(ContainerRegistrationKeys.PG_CONNECTION), new Date(Date.now() + 20 * 60e3))
       expect(counts).toMatchObject({ error: 0, on_seen_deleted: 1 })
       expect(await setting("on_seen:cart:cart_old")).toBeUndefined()
+      expect(await setting("placed_while_off:cart:cart_old")).toBeUndefined()
       expect(await setting("onXseen:cart:cart_old")).toBe("{}")
       expect(await setting("on_seen:cart:cart_race")).toEqual(expect.any(String))
+      expect(JSON.parse((await setting("on_seen:cart:cart_again"))!)).toMatchObject({ boot_id: "a-process" })
+      expect(await setting("placed_while_off:cart:cart_again")).toEqual(expect.any(String))
+      expect(await setting("placed_while_off:cart:cart_unseen")).toEqual(expect.any(String))
+    })
+
+    it("the sweep's delete checks the age again in Postgres: an on_seen row a process with checks on rewrites after the sweep read it stays (its cart's mark goes)", async () => {
+      const container = getContainer()
+      const service = container.resolve("navexa_agecheck")
+      const deps = agecheckDeps(container)
+      const old = `now() - interval '31 days'`
+      const mark = JSON.stringify({ v: 1, mode: "off", boot_id: "an-off-process", at: new Date().toISOString(), source: "checkout", cart_id: "cart_racing" })
+      await sql(
+        DB,
+        `insert into navexa_agecheck_setting (id, key, value, created_at, updated_at) values
+          ('acst_racing_seen', 'on_seen:cart:cart_racing', '{}', ${old}, ${old}),
+          ('acst_racing_mark', 'placed_while_off:cart:cart_racing', $1, ${old}, ${old})`,
+        [mark]
+      )
+      const deleteSettings = service.deleteSettings.bind(service)
+      const spy = jest.spyOn(service, "deleteSettings").mockImplementation(async (selector: any) => {
+        // Between the sweep's read and its delete of the on_seen rows, a checkout sees the cart.
+        if (selector?.updated_at) await deps.offMarks!.markCartSeenOn("cart_racing", { v: 1, mode: "pre-payment", boot_id: "a-process", at: new Date().toISOString() })
+        return deleteSettings(selector)
+      })
+      try {
+        const deleted = await deps.offMarks!.deleteSeenOlderThan(new Date(Date.now() - 30 * 86400e3))
+        expect(deleted).toBe(0)
+      } finally {
+        spy.mockRestore()
+      }
+      expect(JSON.parse((await setting("on_seen:cart:cart_racing"))!)).toMatchObject({ boot_id: "a-process" })
+      expect(await setting("placed_while_off:cart:cart_racing")).toBeUndefined()
     })
 
     it("a draft converted in mode off without a mark, after the sweep's scan passed its creation, is held and alerted once", async () => {
@@ -347,6 +396,59 @@ medusaIntegrationTestRunner({
       expect(view.data).toMatchObject({ placed_while_off: false, agecheck: { guarded: true, status: "held", untracked: true } })
       const items = await orderItems(container, draftId)
       expect((await api.post(`/admin/orders/${draftId}/fulfillments`, { items, location_id: store.stockLocationId }, admin())).status).toBe(409)
+    })
+
+    it("an order an off worker placed from a cart this process refused stays held once the sweep deletes the cart's on_seen row, 30 days on", async () => {
+      const container = getContainer()
+      const deps = agecheckDeps(container)
+      const pg = container.resolve(ContainerRegistrationKeys.PG_CONNECTION)
+      const { cartId, headers } = await readyCart(api, store)
+      const refused = await complete(api, cartId, headers)
+      expect(refused.status).toBe(400)
+      expect(await setting(`on_seen:cart:${cartId}`)).toEqual(expect.any(String))
+      // An off worker completes the cart from the payment webhook: its validate hook marks the cart,
+      // then the completion creates the order (no order.placed run stamps it in mode off).
+      await sql(DB, `insert into navexa_agecheck_setting (id, key, value) values ($1, $2, $3)`, [
+        "acst_webhook_mark",
+        `placed_while_off:cart:${cartId}`,
+        JSON.stringify({ v: 1, mode: "off", boot_id: "an-off-worker", at: new Date().toISOString(), source: "checkout", cart_id: cartId }),
+      ])
+      await new Promise((r) => setTimeout(r, 20))
+      const [order] = await container.resolve(Modules.ORDER).createOrders([
+        {
+          currency_code: "usd",
+          region_id: store.regionId,
+          sales_channel_id: store.salesChannelId,
+          email: "ada@example.com",
+          shipping_address: ADDRESS,
+          billing_address: ADDRESS,
+          items: [{ title: "Pod", quantity: 1, unit_price: 25, variant_id: store.variantId }],
+        } as any,
+      ])
+      await container.resolve(ContainerRegistrationKeys.LINK).create({ [Modules.ORDER]: { order_id: order.id }, [Modules.CART]: { cart_id: cartId } })
+      // Only the on_seen row voids the mark: without it the mark would exempt this order.
+      const stored = await deps.offMarks!.find(order.id, cartId)
+      const subject = { id: order.id, cart_id: cartId, created_at: order.created_at }
+      expect(validOffMark(stored, subject)).toBe(false)
+      expect(validOffMark({ ...stored, cartSeenOn: undefined }, subject)).toBe(true)
+      expect((await api.get(`/admin/orders/${order.id}/agecheck`, admin())).data).toMatchObject({ placed_while_off: false, agecheck: { guarded: true, status: "held", untracked: true } })
+
+      // 31 days on: the sweep deletes the row, and the cart's mark first.
+      const old = `now() - interval '31 days'`
+      await sql(DB, `update navexa_agecheck_setting set created_at = ${old}, updated_at = ${old} where key = $1`, [`on_seen:cart:${cartId}`])
+      const counts = await sweepHeldOrders(container, deps, pg, new Date(Date.now() + 20 * 60e3))
+      expect(counts.error).toBe(0)
+      expect(counts.on_seen_deleted).toBeGreaterThanOrEqual(1)
+      expect(await setting(`on_seen:cart:${cartId}`)).toBeUndefined()
+      expect(await setting(`placed_while_off:cart:${cartId}`)).toBeUndefined()
+
+      // Still held: not exempt, not cleared, refused by the fulfilment block, untracked in the panel.
+      expect(await orderHoldState(container, deps, order.id)).toEqual({ cleared: false, status: "held", reason: null, guarded: true })
+      expect((await api.get(`/admin/orders/${order.id}/agecheck`, admin())).data).toMatchObject({ placed_while_off: false, agecheck: { guarded: true, status: "held", untracked: true } })
+      const items = await orderItems(container, order.id)
+      const blocked = await api.post(`/admin/orders/${order.id}/fulfillments`, { items, location_id: store.stockLocationId }, admin())
+      expect(blocked.status).toBe(409)
+      expect(blocked.data).toMatchObject({ code: "agecheck_held", status: "held" })
     })
   },
 })

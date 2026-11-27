@@ -14,9 +14,11 @@ export const SWEEP_BATCH = 50
 export const SWEEP_LOOKBACK_DAYS = 30
 export const CART_CHECK_TTL_DAYS = 30
 /**
- * on_seen rows (off-marks.ts) are deleted after this long: they matter while an off process could
- * still complete the cart (a payment webhook arrives within minutes; an authorization lapses within
- * days), and there is one per checked cart.
+ * An on_seen row (off-marks.ts) is deleted this long after a process with checks on last saw its
+ * cart: it matters while an off process could still complete the cart (a payment webhook arrives
+ * within minutes; an authorization lapses within days), and there is one per checked cart. The
+ * cart's off mark is deleted first, so a mark the row voided never counts again and the order it
+ * would have exempted stays guarded.
  */
 export const ON_SEEN_TTL_DAYS = 30
 
@@ -42,8 +44,8 @@ export const EXPIRED_ORDERS_SQL = `SELECT id FROM "order"
  * deferred: re-run every held or pending order not parked for review. Each HOLD answer rewrites the
  * order, so oldest-updated first rotates through a backlog larger than one batch. An order still held
  * past the lookback gets one alert (sweep_expired) instead of dropping out silently. A guarded order
- * with no AgeCheck state gets one alert too (alertUntrackedOrders). Cart-check and on_seen rows older
- * than 30 days are deleted.
+ * with no AgeCheck state gets one alert too (alertUntrackedOrders). Cart-check rows older than 30 days
+ * are deleted, and on_seen rows 30 days after their cart's last sighting, each with its cart's off mark.
  */
 export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, pg: PgLike, now: Date = new Date()): Promise<Record<string, number>> {
   const cutoff = new Date(now.getTime() - SWEEP_LOOKBACK_DAYS * 86400e3).toISOString()

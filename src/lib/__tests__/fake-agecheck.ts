@@ -340,15 +340,20 @@ export function fakeDeps(
         if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
         settings.set(OFF_MARK_KEY.cart(cartId), JSON.stringify(mark))
       },
+      // A repeat rewrites the row: its time is the cart's last sighting.
       markCartSeenOn: async (cartId, seen) => {
         if (options.mode === "off") throw new Error("a process with mode off never records an on_seen row")
-        if (!settings.has(ON_SEEN_KEY.cart(cartId))) settings.set(ON_SEEN_KEY.cart(cartId), JSON.stringify(seen))
+        settings.set(ON_SEEN_KEY.cart(cartId), JSON.stringify(seen))
       },
-      // The fake keeps no row times: an on_seen row's own `at` stands in for its created_at.
+      // The fake keeps no row times: an on_seen row's own `at` stands in for its updated_at. The
+      // cart's off mark goes first, as in the module's store.
       deleteSeenOlderThan: async (before) => {
         let count = 0
-        for (const [k, v] of settings) {
-          if (k.startsWith(ON_SEEN_PREFIX) && new Date(JSON.parse(v).at).getTime() < before.getTime()) (settings.delete(k), count++)
+        for (const [k, v] of [...settings]) {
+          if (!k.startsWith(ON_SEEN_PREFIX) || new Date(JSON.parse(v).at).getTime() >= before.getTime()) continue
+          if (k.startsWith(ON_SEEN_KEY.cart(""))) settings.delete(OFF_MARK_KEY.cart(k.slice(ON_SEEN_KEY.cart("").length)))
+          settings.delete(k)
+          count++
         }
         return count
       },

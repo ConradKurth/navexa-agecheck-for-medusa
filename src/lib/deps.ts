@@ -52,9 +52,15 @@ export interface OffMarkStore {
   find(orderId: string, cartId: string | null): Promise<Required<OffMarks>>
   writeOrder(orderId: string, mark: OffMark): Promise<void>
   writeCart(cartId: string, mark: OffMark): Promise<void>
-  /** Records that a process with checks on saw the cart at completion. The first row stays (a repeat is no error). */
+  /**
+   * Records that a process with checks on saw the cart at completion. One row per cart: a repeat
+   * rewrites it, so its time is the last sighting (two processes at once leave one row, no error).
+   */
   markCartSeenOn(cartId: string, seen: OnSeen): Promise<void>
-  /** Deletes on_seen rows created before `before` (a batch per call); answers how many. */
+  /**
+   * Deletes on_seen rows last written before `before` (a batch per call), each cart's off mark first:
+   * a mark the row voided never counts again. Answers how many on_seen rows it deleted.
+   */
   deleteSeenOlderThan(before: Date): Promise<number>
 }
 
