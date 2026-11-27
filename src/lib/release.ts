@@ -11,10 +11,11 @@ import { AgeCheckError, type AgeCheckClient } from "./client"
 import { agecheckDeps, type AgeCheckDeps } from "./deps"
 import { emitAlert, emitOrderUpdatedEvent, emitStatusChanged } from "./events"
 import { allowedOrderReturnUrl, sendLinkLocked } from "./links"
-import { loadOrder, orderRequirement, type AgeCheckOrder } from "./load"
+import { loadOrder, orderSubject, type AgeCheckOrder } from "./load"
 import { foreignAgeCheckKeys, isAgeCheckCleared, writeOrderMetadata } from "./order-metadata"
 import { isLockTimeout, orderLockKey, withLock } from "./lock"
 import { allowsTestRelease } from "./options"
+import { evaluateRequirement } from "./requirement"
 import { KEYS, type Address, type AgeCheckHoldStatus, type ConnectCode, type GetClearanceResponse, type Identity, type Verification } from "./types"
 
 type Container = { resolve: (key: string) => any }
@@ -434,7 +435,7 @@ async function runForOrder(
   const outcome = await withLock(container, orderLockKey(orderId), opts.lockTimeoutSeconds ?? 15, async (): Promise<AgeCheckOutcome> => {
     const order = await loadOrder(container, orderId)
     if (!order) return "skipped"
-    const requirement = await orderRequirement(container, deps, order)
+    const requirement = evaluateRequirement(await orderSubject(container, order), deps.options, await deps.installedAt())
     if (!requirement.guarded) return "skipped"
     // A late webhook or re-send must not spend the clearance and record a sale that will not ship.
     if (order.status === "canceled") {
@@ -458,7 +459,7 @@ async function runForOrder(
     try {
       // Without the dropped keys the order may not be guarded after all (an exempt channel, say).
       if (await forgetForeignState(run)) {
-        const after = await orderRequirement(container, deps, order)
+        const after = evaluateRequirement(await orderSubject(container, order), deps.options, await deps.installedAt())
         if (!after.guarded) return "skipped"
       }
       return await step(run)

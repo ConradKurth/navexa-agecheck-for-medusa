@@ -5,9 +5,8 @@
 // plugin's dependencies over in-memory stores.
 import { mergeMetadata } from "@medusajs/framework/utils"
 import { AgeCheckError } from "../client"
-import type { AgeCheckDeps, CartCheckRow, KeyKind } from "../deps"
+import { UNTRACKED_ALERTED_KEY, type AgeCheckDeps, type CartCheckRow, type KeyKind } from "../deps"
 import type { AgeCheckCart, AgeCheckOrder } from "../load"
-import { OFF_MARK_KEY, ON_SEEN_KEY, ON_SEEN_PREFIX, reservedSettingError, UNTRACKED_ALERTED_KEY } from "../off-marks"
 import { resolveOptions, type AgeCheckPluginOptions } from "../options"
 import type { GetIntegrationInfoResponse } from "../types"
 
@@ -291,14 +290,7 @@ export const LIVE_INFO: GetIntegrationInfoResponse = {
 /** The plugin's dependencies over in-memory stores and a fake client. */
 export function fakeDeps(
   client: unknown,
-  over: {
-    options?: AgeCheckPluginOptions
-    info?: Partial<Record<KeyKind, GetIntegrationInfoResponse | null>>
-    installedAt?: Date | null
-    rows?: CartCheckRow[]
-    /** The settings table, shared by deps built for several processes (one per mode) on one database. */
-    settings?: Map<string, string>
-  } = {}
+  over: { options?: AgeCheckPluginOptions; info?: Partial<Record<KeyKind, GetIntegrationInfoResponse | null>>; installedAt?: Date | null; rows?: CartCheckRow[] } = {}
 ) {
   const options = resolveOptions({
     startApiKey: LIVE_START,
@@ -308,7 +300,7 @@ export function fakeDeps(
     ...over.options,
   })
   const rows = new Map<string, CartCheckRow>((over.rows ?? []).map((r) => [r.id, { ...r }]))
-  const settings = over.settings ?? new Map<string, string>()
+  const settings = new Map<string, string>()
   let n = 0
   const deps: AgeCheckDeps = {
     options,
@@ -316,48 +308,8 @@ export function fakeDeps(
     integrationInfo: async (kind) =>
       over.info && kind in over.info ? (over.info[kind] ?? null) : { ...LIVE_INFO, scopes: kind === "start" ? ["agecheck:verify"] : ["agecheck:clearance", "agecheck:verify"] },
     installedAt: async () => (over.installedAt === undefined ? new Date("2026-01-01T00:00:00Z") : over.installedAt),
-    settings: {
-      get: async (k) => settings.get(k) ?? null,
-      set: async (k, v) => {
-        const reserved = reservedSettingError(k)
-        if (reserved) throw reserved
-        settings.set(k, v)
-      },
-    },
-    // As the module service stores them: settings rows; marks written only by a process in mode off,
-    // on_seen rows only by a process in another mode.
-    offMarks: {
-      find: async (orderId, cartId) => ({
-        order: settings.get(OFF_MARK_KEY.order(orderId)),
-        cart: cartId ? settings.get(OFF_MARK_KEY.cart(cartId)) : undefined,
-        cartSeenOn: cartId ? settings.get(ON_SEEN_KEY.cart(cartId)) : undefined,
-      }),
-      writeOrder: async (orderId, mark) => {
-        if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
-        settings.set(OFF_MARK_KEY.order(orderId), JSON.stringify(mark))
-      },
-      writeCart: async (cartId, mark) => {
-        if (options.mode !== "off") throw new Error("only a process with mode off records an off mark")
-        settings.set(OFF_MARK_KEY.cart(cartId), JSON.stringify(mark))
-      },
-      // A repeat rewrites the row: its time is the cart's last sighting.
-      markCartSeenOn: async (cartId, seen) => {
-        if (options.mode === "off") throw new Error("a process with mode off never records an on_seen row")
-        settings.set(ON_SEEN_KEY.cart(cartId), JSON.stringify(seen))
-      },
-      // The fake keeps no row times: an on_seen row's own `at` stands in for its updated_at. The
-      // cart's off mark goes first, as in the module's store.
-      deleteSeenOlderThan: async (before) => {
-        let count = 0
-        for (const [k, v] of [...settings]) {
-          if (!k.startsWith(ON_SEEN_PREFIX) || new Date(JSON.parse(v).at).getTime() >= before.getTime()) continue
-          if (k.startsWith(ON_SEEN_KEY.cart(""))) settings.delete(OFF_MARK_KEY.cart(k.slice(ON_SEEN_KEY.cart("").length)))
-          settings.delete(k)
-          count++
-        }
-        return count
-      },
-    },
+    settings: { get: async (k) => settings.get(k) ?? null, set: async (k, v) => void settings.set(k, v) },
+    // As the module service stores them: settings rows, the first record stays.
     untrackedAlerts: {
       has: async (orderId) => settings.has(UNTRACKED_ALERTED_KEY(orderId)),
       record: async (orderId, at) => {

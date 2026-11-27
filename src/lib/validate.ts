@@ -8,10 +8,9 @@ import { MedusaError } from "@medusajs/framework/utils"
 import { isUsAddress, shipToHash, shipToOf } from "./address"
 import { AgeCheckError } from "./client"
 import { agecheckDeps, type AgeCheckDeps } from "./deps"
-import { agecheckLogger, emitAlert } from "./events"
+import { emitAlert } from "./events"
 import { allPickup, type AgeCheckCart } from "./load"
 import { refusalMessage, type CheckoutRefusal } from "./messages"
-import { markCheckoutPlacedWhileOff, recordCartSeenOn } from "./off-marks"
 import { evaluateRequirement, matchesExemptMetadata } from "./requirement"
 import { AGECHECK_METADATA_PREFIX, AGECHECK_STATUS_KEY, type Verification } from "./types"
 import { passIsFresh, verificationVerdict } from "./verdict"
@@ -103,11 +102,7 @@ export async function decideCheckout(args: {
 
 /**
  * The validate hook handler, with the hook's exact signature: throws MedusaError NOT_ALLOWED to
- * refuse the cart. Any lookup error refuses (never fails open). It also keeps the cart's off mark
- * (off-marks.ts): in mode "off" an admitted completion marks the cart, so the order it creates is
- * not held when the mode comes back on; in any other mode it first records that a process with
- * checks on saw the cart (before it decides, whatever it decides), so no off mark on that cart
- * ever exempts an order.
+ * refuse the cart. Any lookup error refuses (never fails open).
  *
  *   // src/workflows/hooks/complete-cart.ts in a host that has its own validate hook
  *   completeCartWorkflow.hooks.validate(async ({ input, cart }, { container }) => {
@@ -126,21 +121,13 @@ export async function agecheckValidateCompleteCart({ cart }: AgeCheckValidateInp
   } catch {
     throw new AgeCheckRefusedError("unavailable", refusalMessage("unavailable"))
   }
-  try {
-    await recordCartSeenOn(deps, snapshot.id)
-  } catch {
-    throw new AgeCheckRefusedError("unavailable", refusalMessage("unavailable"))
-  }
   let decision: ValidateDecision
   try {
     decision = await decideCheckout({ cart: snapshot, deps, allPickup: await allPickup(container, snapshot.shipping_methods) })
   } catch {
     decision = { ok: false, reason: "unavailable" }
   }
-  if (decision.ok) {
-    await markCheckoutPlacedWhileOff(deps, snapshot.id, agecheckLogger(container))
-    return
-  }
+  if (decision.ok) return
   if (decision.alert) {
     await emitAlert(container, {
       reason: decision.alert,

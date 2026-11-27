@@ -4,11 +4,9 @@ import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusaj
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { addressLockKey, type MedusaAddress } from "./address"
 import { agecheckDeps } from "./deps"
-import { agecheckLogger } from "./events"
 import { orderHoldState } from "./fulfilment"
 import { exemptMetadataKeys } from "./requirement"
 import { ADDRESS_LOCKED_MESSAGE, heldMessage } from "./messages"
-import { markDraftConversionPlacedWhileOff } from "./off-marks"
 import { AGECHECK_METADATA_PREFIX, AGECHECK_STATUS_KEY, KEYS } from "./types"
 
 const isAgeCheckKey = (key: string) => key.startsWith(AGECHECK_METADATA_PREFIX)
@@ -163,34 +161,6 @@ export async function adminDraftOrderGuard(req: MedusaRequest, res: MedusaRespon
   }
   const changed = agecheckMetadataChanges(current, metadata)
   if (changed.length) return refuseMetadataLock(res, changed)
-  next()
-}
-
-/**
- * POST /admin/draft-orders/:id/convert-to-order in a process running with mode "off": once the route
- * answered 2xx, marks the order (a converted draft keeps its id) as placed while off
- * (off-marks.ts), so it is not held when the mode comes back on. Never refuses and never delays the
- * conversion; in any other mode it does nothing. Without the mark (a crash before it is written)
- * the order is only held later, and alerted.
- */
-export async function draftConvertOffMark(req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction): Promise<void> {
-  let deps: ReturnType<typeof agecheckDeps>
-  try {
-    deps = agecheckDeps(req.scope)
-  } catch {
-    return next()
-  }
-  const orderId = (req.params as Record<string, string>)?.id
-  if (deps.options.mode === "off" && deps.offMarks && orderId) {
-    res.on("finish", () => {
-      if (res.statusCode < 200 || res.statusCode >= 300) return
-      markDraftConversionPlacedWhileOff(deps, orderId).catch((err) => {
-        agecheckLogger(req.scope).warn(
-          `agecheck: could not record that order ${orderId} was converted while mode is off (${(err as Error)?.message ?? "error"}); it will be held when the mode is back on`
-        )
-      })
-    })
-  }
   next()
 }
 

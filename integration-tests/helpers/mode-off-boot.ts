@@ -1,8 +1,8 @@
 // `medusa exec` script for mode-off.spec: the first process of the store's boot with mode "off",
 // as a one-off script runs (exec is server mode: no subscribers, no jobs, no HTTP). Seeds the store
 // and places a checkout order through the core workflows; the app's own validate hook runs the
-// plugin's check in this process, where mode "off" admits the cart and marks it. Writes the ids the
-// spec needs to AGECHECK_BOOT_OUT as JSON.
+// plugin's check in this process, where mode "off" admits the cart (and records nothing). Writes the
+// ids the spec needs to AGECHECK_BOOT_OUT as JSON.
 import { writeFileSync } from "fs"
 import {
   addShippingMethodToCartWorkflow,

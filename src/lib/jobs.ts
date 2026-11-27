@@ -2,8 +2,9 @@
 import { AgeCheckError } from "./client"
 import type { AgeCheckDeps } from "./deps"
 import { emitAlert } from "./events"
-import { loadOrder, orderRequirement } from "./load"
+import { loadOrder, orderSubject } from "./load"
 import { AGECHECK_REVIEW_REASONS, attachAndRelease, markSweepExpired, type AgeCheckOutcome } from "./release"
+import { evaluateRequirement } from "./requirement"
 import { reportOrderShipment } from "./shipment"
 import { KEYS } from "./types"
 
@@ -13,14 +14,6 @@ export type PgLike = { raw: (sql: string, bindings?: unknown[]) => Promise<{ row
 export const SWEEP_BATCH = 50
 export const SWEEP_LOOKBACK_DAYS = 30
 export const CART_CHECK_TTL_DAYS = 30
-/**
- * An on_seen row (off-marks.ts) is deleted this long after a process with checks on last saw its
- * cart: it matters while an off process could still complete the cart (a payment webhook arrives
- * within minutes; an authorization lapses within days), and there is one per checked cart. The
- * cart's off mark is deleted first, so a mark the row voided never counts again and the order it
- * would have exempted stays guarded.
- */
-export const ON_SEEN_TTL_DAYS = 30
 
 export const HELD_ORDERS_SQL = `SELECT id FROM "order"
   WHERE deleted_at IS NULL AND is_draft_order = false AND status <> 'canceled'
@@ -45,7 +38,7 @@ export const EXPIRED_ORDERS_SQL = `SELECT id FROM "order"
  * order, so oldest-updated first rotates through a backlog larger than one batch. An order still held
  * past the lookback gets one alert (sweep_expired) instead of dropping out silently. A guarded order
  * with no AgeCheck state gets one alert too (alertUntrackedOrders). Cart-check rows older than 30 days
- * are deleted, and on_seen rows 30 days after their cart's last sighting, each with its cart's off mark.
+ * are deleted.
  */
 export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, pg: PgLike, now: Date = new Date()): Promise<Record<string, number>> {
   const cutoff = new Date(now.getTime() - SWEEP_LOOKBACK_DAYS * 86400e3).toISOString()
@@ -80,13 +73,6 @@ export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, 
     counts.cart_checks_deleted = await deps.cartChecks.deleteOlderThan(new Date(now.getTime() - CART_CHECK_TTL_DAYS * 86400e3))
   } catch {
     counts.error += 1
-  }
-  if (deps.offMarks) {
-    try {
-      counts.on_seen_deleted = await deps.offMarks.deleteSeenOlderThan(new Date(now.getTime() - ON_SEEN_TTL_DAYS * 86400e3))
-    } catch {
-      counts.error += 1
-    }
   }
   return counts
 }
@@ -128,14 +114,16 @@ function parseCursor(raw: string | null): Cursor | null {
 
 /**
  * One agecheck.alert (untracked_order) per guarded order that carries no AgeCheck state: placed while
- * checks may have been off and left without a valid off mark (a crash, a host without the validate
- * hook, a cart a process with checks on had seen), a draft converted without a mark, or created
- * around every workflow. Nothing re-checks such an order, so staff must press Retry clearance. The
- * scan walks orders in the order they last changed, from the install, UNTRACKED_GRACE_MINUTES behind
- * now (an order's own order.placed run comes first), keeping its place in the settings. An order
- * that changes again comes round again; the untracked_alerted row the sweep writes for each order it
- * alerts keeps that to one alert per order. It does nothing while mode is "off": then no untracked
- * order is guarded, and the cursor must not pass orders the mode will hold once it is back on.
+ * the mode was "off" (mode off stamps no cart and processes no order), a draft converted then, or an
+ * order created around the order.placed run (a lost run, a script calling the order module). Such an
+ * order is held like any other, never exempt, and nothing re-checks it: staff press Retry clearance
+ * (the shopper gets a link) or make an override in the AgeCheck dashboard. The scan walks orders in
+ * the order they last changed, from the install, UNTRACKED_GRACE_MINUTES behind now (an order's own
+ * order.placed run comes first), keeping its place in the settings. An order that changes again
+ * comes round again; the untracked_alerted row the sweep writes for each order it alerts keeps that
+ * to one alert per order (at least once: a record that cannot be written means the alert comes
+ * again). It does nothing while mode is "off": then no untracked order is guarded, and the cursor
+ * must not pass orders the mode will hold once it is back on.
  */
 export async function alertUntrackedOrders(
   container: Container,
@@ -161,14 +149,14 @@ export async function alertUntrackedOrders(
         if (!(await alerts?.has(row.id))) {
           const order = await loadOrder(container, row.id)
           if (order && order.status !== "canceled") {
-            const requirement = await orderRequirement(container, deps, order)
+            const requirement = evaluateRequirement(await orderSubject(container, order), deps.options, installedAt)
             if (requirement.guarded && !requirement.tracked) {
               await emitAlert(container, {
                 reason: "untracked_order",
                 level: "error",
                 order_id: order.id,
                 message:
-                  "the order has no AgeCheck state (placed while checks may have been off, or created around the order.placed run); it stays held and nothing re-checks it: press Retry clearance on the order",
+                  "the order has no AgeCheck state (placed while checks were off, or before the plugin's run reached it); it stays held and nothing re-checks it: press Retry clearance on the order (the shopper gets a link) or make an override in the AgeCheck dashboard",
                 extra: { created_at: row.created_at, staff_order: requirement.staffOrder },
               })
               await alerts?.record(order.id, now)

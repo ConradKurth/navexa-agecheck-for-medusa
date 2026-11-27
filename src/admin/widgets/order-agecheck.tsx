@@ -1,7 +1,7 @@
 import { defineWidgetConfig } from "@medusajs/admin-sdk"
 import { Alert, Button, Container, Heading, StatusBadge, Text } from "@medusajs/ui"
 import { useEffect, useState, type ReactNode } from "react"
-import { LINK, LINK_ASKS_AGAIN, PLACED_WHILE_OFF_WARNING, REASON, STAFF_ORDER_WARNING, STATUS, UNTRACKED_ORDER, UNTRACKED_ORDER_DETAIL } from "../lib/copy"
+import { LINK, LINK_ASKS_AGAIN, REASON, STAFF_ORDER_WARNING, STATUS, UNTRACKED_ORDER, UNTRACKED_ORDER_DETAIL } from "../lib/copy"
 import { errorBody, sdk } from "../lib/sdk"
 
 type AgeCheckSummary = {
@@ -24,7 +24,7 @@ type AgeCheckSummary = {
   untracked?: boolean
 }
 
-type Answer = { agecheck: AgeCheckSummary | null; unverified_staff_order?: boolean; placed_while_off?: boolean; test_mode?: boolean | null }
+type Answer = { agecheck: AgeCheckSummary | null; unverified_staff_order?: boolean; test_mode?: boolean | null }
 
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : null)
 
@@ -38,8 +38,8 @@ const Line = ({ label, children }: { label: string; children: ReactNode }) => (
 // The order's AgeCheck state (port of Zavro's order-agecheck widget): status, reason, verification,
 // the emailed link with Resend, Retry clearance for an order parked for review (only AgeCheck's answer
 // can clear it), and what happened to a denied order. Exempt orders show nothing; a staff order the
-// merchant exempted, or one placed while mode was "off", shows a warning, never a block; a guarded
-// order AgeCheck never checked (placed while checks may have been off) asks for Retry clearance.
+// merchant exempted shows a warning, never a block; a guarded order AgeCheck never checked (placed
+// while checks were off, say) is held like any other and asks for Retry clearance.
 const OrderAgeCheckWidget = ({ data }: { data: { id?: string; order?: { id: string } } }) => {
   const orderId = data?.id ?? data?.order?.id ?? ""
   const [answer, setAnswer] = useState<Answer | null>(null)
@@ -89,14 +89,14 @@ const OrderAgeCheckWidget = ({ data }: { data: { id?: string; order?: { id: stri
     )
   }
   const summary = answer?.agecheck ?? null
-  if (!summary && (answer?.unverified_staff_order || answer?.placed_while_off)) {
+  if (!summary && answer?.unverified_staff_order) {
     return (
       <Container className="p-6">
         <div className="mb-3 flex items-center justify-between gap-2">
           <Heading level="h2">Age verification</Heading>
           <StatusBadge color="orange">Not verified</StatusBadge>
         </div>
-        <Alert variant="warning">{answer?.placed_while_off ? PLACED_WHILE_OFF_WARNING : STAFF_ORDER_WARNING}</Alert>
+        <Alert variant="warning">{STAFF_ORDER_WARNING}</Alert>
       </Container>
     )
   }

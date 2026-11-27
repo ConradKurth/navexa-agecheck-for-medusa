@@ -1,7 +1,6 @@
-import { MedusaError, MedusaService } from "@medusajs/framework/utils"
+import { MedusaService } from "@medusajs/framework/utils"
 import { createAgeCheckClient, type AgeCheckClient } from "../../lib/client"
-import type { AgeCheckDeps, CartCheckPatch, CartCheckRow, KeyKind, OffMarkStore, UntrackedAlertStore } from "../../lib/deps"
-import { OFF_MARK_KEY, ON_SEEN_KEY, ON_SEEN_PREFIX, reservedSettingError, UNTRACKED_ALERTED_KEY, type OffMark } from "../../lib/off-marks"
+import { UNTRACKED_ALERTED_KEY, type AgeCheckDeps, type CartCheckPatch, type CartCheckRow, type KeyKind, type UntrackedAlertStore } from "../../lib/deps"
 import { resolveOptions, type ResolvedOptions } from "../../lib/options"
 import type { GetIntegrationInfoResponse } from "../../lib/types"
 import CartCheck from "./models/cart-check"
@@ -16,8 +15,8 @@ type InfoEntry = { at: number; ttl: number; value: GetIntegrationInfoResponse | 
 /**
  * The navexa_agecheck module: the validated plugin options, the start and fulfilment clients, a
  * GetIntegrationInfo cache per key (fail closed: an unknown mode never admits or releases), and the
- * cart-check and settings tables (the settings table also holds the off marks, the on_seen rows and
- * the sweep's untracked-order alert records).
+ * cart-check and settings tables (the settings table also holds the release sweep's untracked-order
+ * cursor and its alert records).
  */
 class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) {
   protected readonly options_: ResolvedOptions
@@ -81,17 +80,7 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
     return row ? (row as { value: string }).value : null
   }
 
-  /**
-   * Writes a plugin-wide value. Off marks, on_seen rows and untracked-order alert records are refused
-   * here: only offMarkStore and untrackedAlertStore write them.
-   */
   async setSetting(key: string, value: string): Promise<void> {
-    const reserved = reservedSettingError(key)
-    if (reserved) throw reserved
-    await this.putSetting_(key, value)
-  }
-
-  protected async putSetting_(key: string, value: string): Promise<void> {
     const [row] = await this.listSettings({ key }, { take: 1 })
     if (row) await this.updateSettings({ id: (row as { id: string }).id, value })
     else await this.createSettings({ key, value })
@@ -99,7 +88,7 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
 
   /**
    * Inserts a row unless the key has one: the first write stays. Two processes inserting the same key
-   * at once is no error (the unique index refuses the second insert; the row it lost to is there).
+   * at once is no error (the unique index on key refuses the second insert; the row it lost to is there).
    */
   protected async insertSetting_(key: string, value: string): Promise<void> {
     const exists = async () => (await this.listSettings({ key }, { take: 1, select: ["id"] })).length > 0
@@ -108,6 +97,14 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
       await this.createSettings({ key, value })
     } catch (err) {
       if (!(await exists())) throw err
+    }
+  }
+
+  /** The release sweep's record of the untracked orders it alerted (lib/jobs.ts): one settings row per order. */
+  untrackedAlertStore(): UntrackedAlertStore {
+    return {
+      has: async (orderId) => (await this.listSettings({ key: UNTRACKED_ALERTED_KEY(orderId) }, { take: 1, select: ["id"] })).length > 0,
+      record: (orderId, at) => this.insertSetting_(UNTRACKED_ALERTED_KEY(orderId), at.toISOString()),
     }
   }
 
@@ -130,81 +127,6 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
     }
   }
 
-  /**
-   * Off marks and on_seen rows (lib/off-marks.ts) as rows of the settings table: no migration, and a
-   * table no core route, metadata or import writes. Only a process running with mode "off" may write
-   * a mark; only a process running with another mode may write an on_seen row. An on_seen row's
-   * updated_at is the last time a process with checks on saw the cart; the sweep deletes the row
-   * ON_SEEN_TTL_DAYS after that, and the cart's off mark before it, so a mark the row voided never
-   * counts again.
-   */
-  offMarkStore(): OffMarkStore {
-    const write = async (key: string, mark: OffMark) => {
-      if (this.options_.mode !== "off") throw new Error(`agecheck: only a process with mode "off" records an off mark (mode is "${this.options_.mode}")`)
-      await this.putSetting_(key, JSON.stringify(mark))
-    }
-    return {
-      find: async (orderId, cartId) => {
-        const keys = [OFF_MARK_KEY.order(orderId), ...(cartId ? [OFF_MARK_KEY.cart(cartId), ON_SEEN_KEY.cart(cartId)] : [])]
-        const rows = (await this.listSettings({ key: keys }, { take: keys.length })) as Array<{ key: string; value: string }>
-        const value = (key: string) => rows.find((r) => r.key === key)?.value
-        return {
-          order: value(keys[0]),
-          cart: cartId ? value(OFF_MARK_KEY.cart(cartId)) : undefined,
-          cartSeenOn: cartId ? value(ON_SEEN_KEY.cart(cartId)) : undefined,
-        }
-      },
-      writeOrder: (orderId, mark) => write(OFF_MARK_KEY.order(orderId), mark),
-      writeCart: (cartId, mark) => write(OFF_MARK_KEY.cart(cartId), mark),
-      markCartSeenOn: async (cartId, seen) => {
-        if (this.options_.mode === "off") throw new Error(`agecheck: a process with mode "off" never records an on_seen row`)
-        const key = ON_SEEN_KEY.cart(cartId)
-        const value = JSON.stringify(seen)
-        // A row there already is rewritten, which moves its updated_at (the sweep's clock) to now.
-        const [row] = (await this.listSettings({ key }, { take: 1, select: ["id"] })) as Array<{ id: string }>
-        if (row) {
-          try {
-            await this.updateSettings({ id: row.id, value })
-          } catch (err) {
-            // The sweep deleted the row after the read: a new one is inserted below.
-            if ((err as { type?: unknown })?.type !== MedusaError.Types.NOT_FOUND) throw err
-          }
-        }
-        // Any row with the key now is a fresh one (this write, or another process's insert). None is
-        // there only when the sweep deleted it between the read and the write: insert one.
-        await this.insertSetting_(key, value)
-      },
-      deleteSeenOlderThan: async (before) => {
-        // "_" is a LIKE wildcard: escaped, so only on_seen: keys match.
-        const like = `${ON_SEEN_PREFIX.replace(/_/g, "\\_")}%`
-        const rows = (await this.listSettings({ key: { $like: like }, updated_at: { $lt: before } } as any, { select: ["id", "key"], take: 500 })) as Array<{
-          id: string
-          key: string
-        }>
-        if (!rows.length) return 0
-        // Each cart's off mark goes first: a mark the row voided stays void (its order stays guarded),
-        // also when the sweep stops between the two deletes.
-        const cartPrefix = ON_SEEN_KEY.cart("")
-        const markKeys = rows.filter((r) => r.key.startsWith(cartPrefix)).map((r) => OFF_MARK_KEY.cart(r.key.slice(cartPrefix.length)))
-        if (markKeys.length) await this.deleteSettings({ key: markKeys } as any)
-        // The age is checked again by the delete itself: a row a process with checks on rewrote since
-        // the read stays.
-        const ids = rows.map((r) => r.id)
-        await this.deleteSettings({ id: ids, updated_at: { $lt: before } } as any)
-        const left = (await this.listSettings({ id: ids }, { select: ["id"], take: ids.length })) as Array<{ id: string }>
-        return ids.length - left.length
-      },
-    }
-  }
-
-  /** The release sweep's record of the untracked orders it alerted (lib/jobs.ts): one settings row per order. */
-  untrackedAlertStore(): UntrackedAlertStore {
-    return {
-      has: async (orderId) => (await this.listSettings({ key: UNTRACKED_ALERTED_KEY(orderId) }, { take: 1, select: ["id"] })).length > 0,
-      record: (orderId, at) => this.insertSetting_(UNTRACKED_ALERTED_KEY(orderId), at.toISOString()),
-    }
-  }
-
   deps(): AgeCheckDeps {
     const toRow = (r: unknown) => r as CartCheckRow
     return {
@@ -213,7 +135,6 @@ class NavexaAgeCheckModuleService extends MedusaService({ CartCheck, Setting }) 
       integrationInfo: (kind) => this.getIntegrationInfo(kind),
       installedAt: () => this.getInstalledAt(),
       settings: { get: (k) => this.getSetting(k), set: (k, v) => this.setSetting(k, v) },
-      offMarks: this.offMarkStore(),
       untrackedAlerts: this.untrackedAlertStore(),
       cartChecks: {
         find: async (cartId, shipToHash) => {

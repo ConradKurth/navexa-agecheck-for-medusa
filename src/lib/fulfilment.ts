@@ -5,9 +5,10 @@
 // verification and agecheck_cleared_at), never on a bare "cleared" typed somewhere else.
 import { MedusaError } from "@medusajs/framework/utils"
 import { agecheckDeps, type AgeCheckDeps } from "./deps"
-import { loadOrder, orderRequirement } from "./load"
+import { loadOrder, orderSubject } from "./load"
 import { heldMessage } from "./messages"
 import { isAgeCheckCleared } from "./order-metadata"
+import { evaluateRequirement } from "./requirement"
 import { KEYS } from "./types"
 
 type Container = { resolve: (key: string) => any }
@@ -18,7 +19,7 @@ export type HoldState = { cleared: boolean; status: string; reason: string | nul
 export async function orderHoldState(container: Container, deps: AgeCheckDeps, orderId: string): Promise<HoldState | null> {
   const order = await loadOrder(container, orderId)
   if (!order) return null
-  const requirement = await orderRequirement(container, deps, order)
+  const requirement = evaluateRequirement(await orderSubject(container, order), deps.options, await deps.installedAt())
   if (!requirement.guarded) return { cleared: true, status: "exempt", reason: requirement.reason, guarded: false }
   const m = order.metadata ?? {}
   const cleared = isAgeCheckCleared(m)

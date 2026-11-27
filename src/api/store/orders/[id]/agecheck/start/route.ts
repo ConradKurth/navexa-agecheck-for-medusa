@@ -2,9 +2,10 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { AgeCheckError } from "../../../../../../lib/client"
 import { agecheckDeps } from "../../../../../../lib/deps"
 import { allowedOrderReturnUrl } from "../../../../../../lib/links"
-import { loadOrder, orderRequirement } from "../../../../../../lib/load"
+import { loadOrder, orderSubject } from "../../../../../../lib/load"
 import { MESSAGES } from "../../../../../../lib/messages"
 import { clientIp, hitAll } from "../../../../../../lib/rate-limit"
+import { evaluateRequirement } from "../../../../../../lib/requirement"
 import { KEYS } from "../../../../../../lib/types"
 
 const UNAVAILABLE = "Age verification is temporarily unavailable. Please try again in a minute."
@@ -17,7 +18,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse): Promise<voi
   const deps = agecheckDeps(req.scope)
   const order = await loadOrder(req.scope, req.params.id)
   const verificationId = order?.metadata?.[KEYS.verificationId]
-  const requirement = order ? await orderRequirement(req.scope, deps, order) : null
+  const requirement = order ? evaluateRequirement(await orderSubject(req.scope, order), deps.options, await deps.installedAt()) : null
   if (!order || !requirement?.guarded || typeof verificationId !== "string" || !verificationId || order.status === "canceled") {
     res.status(404).json({ code: "no_age_verification", message: "This order has no age verification." })
     return

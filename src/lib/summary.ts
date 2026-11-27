@@ -31,9 +31,10 @@ export type AgeCheckSummary = {
   link: { state: string | null; expires_at: string | null; sent_at: string | null; can_resend: boolean; asks_again: boolean }
   retry: { allowed: boolean; refusal: AgeCheckRetryRefusal | null }
   /**
-   * A guarded order with no AgeCheck state (no agecheck_status, no verification): placed while checks
-   * may have been off without an off mark, or created around the order.placed run. Nothing re-checks
-   * it, so it stays held until staff press Retry clearance (the release sweep alerts once).
+   * 0.1.1. A guarded order with no AgeCheck state (no agecheck_status, no verification): placed while
+   * the mode was "off", or before the plugin's run reached it (created around the order.placed run).
+   * Nothing re-checks it, so it stays held until staff press Retry clearance or make an override in
+   * the AgeCheck dashboard; the release sweep alerts once (untracked_order). Never exempt.
    */
   untracked: boolean
 }

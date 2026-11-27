@@ -1,7 +1,6 @@
 // `medusa exec` script for mode-off.spec: host code converting a draft order while mode is "off"
-// (a quote-accept route, an admin extension, a script). It calls convertDraftOrderWorkflow itself,
-// so no convert-to-order route runs and the plugin writes no mark; exec runs no subscribers, so no
-// order.placed run either. The draft is AGECHECK_DRAFT_ORDER_ID.
+// (a quote-accept route, an admin extension, a script). It calls convertDraftOrderWorkflow itself;
+// exec runs no subscribers, so no order.placed run either. The draft is AGECHECK_DRAFT_ORDER_ID.
 import { convertDraftOrderWorkflow } from "@medusajs/medusa/core-flows"
 import type { MedusaContainer } from "@medusajs/framework/types"
 
