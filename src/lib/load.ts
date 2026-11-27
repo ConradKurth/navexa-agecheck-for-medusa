@@ -92,6 +92,52 @@ export async function allPickup(container: Container, methods: ShippingMethodRow
   return (ids as string[]).every((id) => types.get(id)?.toLowerCase() === "pickup")
 }
 
+/** An order's items and fulfilments, as shippedInFull reads them. */
+export type ShipStateOrder = {
+  items?: Array<{ quantity?: unknown; detail?: { fulfilled_quantity?: unknown } | null } | null> | null
+  fulfillments?: Array<{ shipped_at?: unknown; delivered_at?: unknown; canceled_at?: unknown } | null> | null
+}
+
+export const SHIP_STATE_FIELDS = [
+  "id",
+  "items.quantity",
+  "items.detail.fulfilled_quantity",
+  "fulfillments.shipped_at",
+  "fulfillments.delivered_at",
+  "fulfillments.canceled_at",
+]
+
+const quantity = (v: unknown): number => (v === null || v === undefined || v === "" ? NaN : Number(v))
+
+/**
+ * Whether the order has left in full: every item is fulfilled and every live (not canceled)
+ * fulfilment has shipped or been delivered, so a hold has nothing left to stop. False with no live
+ * fulfilment, an item not fully fulfilled (a partly fulfilled order), or a fulfilment packed but not
+ * shipped: there the hold still stops the rest.
+ */
+export function isShippedInFull(order: ShipStateOrder): boolean {
+  const live = (order.fulfillments ?? []).filter((f) => f && !f.canceled_at)
+  if (!live.length || live.some((f) => !f!.shipped_at && !f!.delivered_at)) return false
+  const items = (order.items ?? []).filter(Boolean)
+  if (!items.length) return false
+  return items.every((i) => {
+    const ordered = quantity(i!.quantity)
+    const fulfilled = quantity(i!.detail?.fulfilled_quantity)
+    return Number.isFinite(ordered) && Number.isFinite(fulfilled) && fulfilled >= ordered
+  })
+}
+
+/**
+ * isShippedInFull for an order by id (false when it does not exist). Read only for an untracked order
+ * (lib/jobs.ts, lib/admin-order.ts): one that shipped in full before anything checked it, while checks
+ * were off, is neither alerted nor retried.
+ */
+export async function shippedInFull(container: Container, orderId: string): Promise<boolean> {
+  const { data } = await query(container).graph({ entity: "order", fields: SHIP_STATE_FIELDS, filters: { id: orderId } })
+  const order = data?.[0] as ShipStateOrder | undefined
+  return order ? isShippedInFull(order) : false
+}
+
 export async function cartSubject(container: Container, cart: AgeCheckCart): Promise<RequirementSubject> {
   return {
     kind: "cart",

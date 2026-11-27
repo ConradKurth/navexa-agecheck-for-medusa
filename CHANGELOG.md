@@ -24,11 +24,18 @@ All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin
   - **Retry clearance** on such an order binds an order-bound verification and asks AgeCheck to
     email the shopper a link; it no longer raises a misleading `validate_not_wired` alert. Staff can
     also use an override in the AgeCheck dashboard.
+  - an untracked order that was fulfilled and shipped in full while off (every item fulfilled,
+    every live fulfilment shipped) is neither alerted nor retried: nothing is left to hold, and a
+    retry would email the shopper of a shipped order and report the shipment to AgeCheck as
+    uncleared. The sweep counts it (`untracked_shipped`); the panel says "Shipped without age
+    verification" and Retry clearance answers `409 already_shipped`. A partly shipped order is
+    alerted and held like the others.
 
 ### Added
 
-- The order summary (`GET /admin/orders/:id/agecheck`) carries `untracked`. Every field 0.1.0 had
-  is unchanged.
+- The order summary (`GET /admin/orders/:id/agecheck`) carries `untracked` and
+  `shipped_untracked`, and `retry.refusal` can be `already_shipped`. Every field 0.1.0 had is
+  unchanged.
 - `agecheck.alert` reason `untracked_order`.
 - README: [Turning checks off and back on](README.md#turning-checks-off-and-back-on).
 

@@ -2,7 +2,7 @@
 import { AgeCheckError } from "./client"
 import type { AgeCheckDeps } from "./deps"
 import { emitAlert } from "./events"
-import { loadOrder, orderSubject } from "./load"
+import { loadOrder, orderSubject, shippedInFull } from "./load"
 import { AGECHECK_REVIEW_REASONS, attachAndRelease, markSweepExpired, type AgeCheckOutcome } from "./release"
 import { evaluateRequirement } from "./requirement"
 import { reportOrderShipment } from "./shipment"
@@ -65,6 +65,7 @@ export async function sweepHeldOrders(container: Container, deps: AgeCheckDeps, 
     const untracked = await alertUntrackedOrders(container, deps, pg, now)
     counts.untracked_scanned = untracked.scanned
     counts.untracked_alerted = untracked.alerted
+    counts.untracked_shipped = untracked.shipped
     counts.error += untracked.error
   } catch {
     counts.error += 1
@@ -117,21 +118,25 @@ function parseCursor(raw: string | null): Cursor | null {
  * the mode was "off" (mode off stamps no cart and processes no order), a draft converted then, or an
  * order created around the order.placed run (a lost run, a script calling the order module). Such an
  * order is held like any other, never exempt, and nothing re-checks it: staff press Retry clearance
- * (the shopper gets a link) or make an override in the AgeCheck dashboard. The scan walks orders in
- * the order they last changed, from the install, UNTRACKED_GRACE_MINUTES behind now (an order's own
- * order.placed run comes first), keeping its place in the settings. An order that changes again
- * comes round again; the untracked_alerted row the sweep writes for each order it alerts keeps that
- * to one alert per order (at least once: a record that cannot be written means the alert comes
- * again). It does nothing while mode is "off": then no untracked order is guarded, and the cursor
- * must not pass orders the mode will hold once it is back on.
+ * (the shopper gets a link) or make an override in the AgeCheck dashboard. An untracked order that
+ * shipped in full already (fulfilled and shipped while checks were off, the normal use of off) has
+ * nothing left to hold: it is counted (shipped), not alerted, and its panel refuses Retry clearance,
+ * which would email its shopper and report its shipment as uncleared. A partly shipped one is alerted
+ * (its hold still stops the rest). The scan walks orders in the order they last changed, from the
+ * install, UNTRACKED_GRACE_MINUTES behind now (an order's own order.placed run comes first), keeping
+ * its place in the settings. An order that changes again comes round again; the untracked_alerted
+ * row the sweep writes for each order it alerts keeps that to one alert per order (at least once: a
+ * record that cannot be written means the alert comes again). It does nothing while mode is "off":
+ * then no untracked order is guarded, and the cursor must not pass orders the mode will hold once it
+ * is back on.
  */
 export async function alertUntrackedOrders(
   container: Container,
   deps: AgeCheckDeps,
   pg: PgLike,
   now: Date = new Date()
-): Promise<{ scanned: number; alerted: number; error: number }> {
-  const counts = { scanned: 0, alerted: 0, error: 0 }
+): Promise<{ scanned: number; alerted: number; shipped: number; error: number }> {
+  const counts = { scanned: 0, alerted: 0, shipped: 0, error: 0 }
   if (deps.options.mode === "off") return counts
   const installedAt = await deps.installedAt()
   if (!installedAt) return counts
@@ -151,16 +156,21 @@ export async function alertUntrackedOrders(
           if (order && order.status !== "canceled") {
             const requirement = evaluateRequirement(await orderSubject(container, order), deps.options, installedAt)
             if (requirement.guarded && !requirement.tracked) {
-              await emitAlert(container, {
-                reason: "untracked_order",
-                level: "error",
-                order_id: order.id,
-                message:
-                  "the order has no AgeCheck state (placed while checks were off, or before the plugin's run reached it); it stays held and nothing re-checks it: press Retry clearance on the order (the shopper gets a link) or make an override in the AgeCheck dashboard",
-                extra: { created_at: row.created_at, staff_order: requirement.staffOrder },
-              })
-              await alerts?.record(order.id, now)
-              counts.alerted++
+              if (await shippedInFull(container, order.id)) {
+                // Nothing left to hold. Not recorded: an order that changes again is read again.
+                counts.shipped++
+              } else {
+                await emitAlert(container, {
+                  reason: "untracked_order",
+                  level: "error",
+                  order_id: order.id,
+                  message:
+                    "the order has no AgeCheck state (placed while checks were off, or before the plugin's run reached it); it stays held and nothing re-checks it: press Retry clearance on the order (the shopper gets a link) or make an override in the AgeCheck dashboard",
+                  extra: { created_at: row.created_at, staff_order: requirement.staffOrder },
+                })
+                await alerts?.record(order.id, now)
+                counts.alerted++
+              }
             }
           }
         }

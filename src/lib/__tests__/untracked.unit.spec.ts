@@ -17,13 +17,14 @@ import {
   UNTRACKED_ORDERS_SQL,
   UNTRACKED_PAGES,
 } from "../jobs"
-import { orderSubject } from "../load"
+import { isShippedInFull, orderSubject } from "../load"
 import { resolveOptions } from "../options"
 import { attachAndRelease, resetNotWiredAlert, retryClearance } from "../release"
 import { evaluateRequirement } from "../requirement"
 import { agecheckSummary } from "../summary"
 import { agecheckValidateCompleteCart } from "../validate"
 import { GET as adminOrderAgeCheck } from "../../api/admin/orders/[id]/agecheck/route"
+import { POST as adminRetry } from "../../api/admin/orders/[id]/agecheck/retry/route"
 import { checkoutCart, checkoutOrder, fakeAgeCheck, fakeContainer, fakeDeps, LIVE_FULFIL, LIVE_START } from "./fake-agecheck"
 
 // Untracked orders (0.1.1): a guarded order with no AgeCheck state, typically one placed while the
@@ -201,7 +202,7 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const { deps, settings } = fakeDeps(fakeAgeCheck().client, { options: { exemptSalesChannelIds: ["sc_wholesale"], exemptPickup: true }, installedAt: INSTALLED })
     const pg = pgOver(orders.map((o) => scanRow(o)))
     // The exempt channel's order is left out by the query itself; the pickup order is exempt by the rules.
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 3, alerted: 2, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 3, alerted: 2, shipped: 0, error: 0 })
     const [, bindings] = pg.raw.mock.calls[0]
     expect(bindings).toEqual([INSTALLED.toISOString(), new Date(NOW.getTime() - UNTRACKED_GRACE_MINUTES * 60e3).toISOString(), INSTALLED.toISOString(), "", '["sc_wholesale"]', 100])
     expect(e.alerts()).toEqual([
@@ -213,7 +214,7 @@ describe("alertUntrackedOrders (release sweep)", () => {
     expect([...settings.keys()].filter((k) => k.startsWith("untracked_alerted:")).sort()).toEqual([UNTRACKED_ALERTED_KEY("o1"), UNTRACKED_ALERTED_KEY("o4")])
     expect(settings.get(UNTRACKED_ALERTED_KEY("o1"))).toBe(NOW.toISOString())
     // The next sweep starts after the cursor: no order is alerted twice.
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 0 })
     expect(e.alerts()).toHaveLength(2)
     // Alerting changed nothing on the orders: they stay held, and exempt nothing.
     expect(e.writes).toEqual([])
@@ -227,15 +228,15 @@ describe("alertUntrackedOrders (release sweep)", () => {
     // The draft is not an order yet: the query leaves it out (is_draft_order).
     const rows = [scanRow(regular)]
     const pg = pgOver(rows)
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, shipped: 0, error: 0 })
     // Converted later (while mode was off, or with a failed order.placed run): status and
     // is_draft_order change, so updated_at moves; created_at does not.
     rows.push(scanRow(draft, "2026-11-25T11:50:00.000Z"))
     // Inside its grace period it is left to its order.placed run.
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 0 })
     const later = new Date(NOW.getTime() + 20 * 60e3)
-    expect(await alertUntrackedOrders(e.container, deps, pg, later)).toEqual({ scanned: 1, alerted: 1, error: 0 })
-    expect(await alertUntrackedOrders(e.container, deps, pg, later)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, later)).toEqual({ scanned: 1, alerted: 1, shipped: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, later)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 0 })
     expect(e.alerts().map((a) => [a.order_id, a.extra])).toEqual([
       ["r1", { created_at: "2026-11-24T12:00:00.000Z", staff_order: false }],
       ["d1", { created_at: "2026-11-23T12:00:00.000Z", staff_order: true }],
@@ -248,12 +249,12 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const { deps } = fakeDeps(fakeAgeCheck().client, { options: { staffOrders: "exempt" }, installedAt: INSTALLED })
     const rows = orders.map((o) => scanRow(o))
     const pg = pgOver(rows)
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 2, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 2, alerted: 1, shipped: 0, error: 0 })
     // Staff edit both orders (a note, an address): both are scanned again; o1 is not alerted again,
     // o2 (a staff order the store exempts) is still exempt.
     for (const r of rows) r.updated_at = "2026-11-25T11:00:00.000Z"
     const has = jest.spyOn(deps.untrackedAlerts!, "has")
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 2, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 2, alerted: 0, shipped: 0, error: 0 })
     expect(has.mock.calls.map(([id]) => id)).toEqual(["o1", "o2"])
     expect(e.alerts().map((a) => a.order_id)).toEqual(["o1"])
   })
@@ -263,7 +264,7 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const e = fakeContainer(orders)
     const { deps } = fakeDeps(fakeAgeCheck().client, { installedAt: INSTALLED })
     // The rows as an earlier read returned them, before the changes.
-    expect(await alertUntrackedOrders(e.container, deps, pgOver(orders.map((o) => scanRow(o))), NOW)).toEqual({ scanned: 2, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pgOver(orders.map((o) => scanRow(o))), NOW)).toEqual({ scanned: 2, alerted: 0, shipped: 0, error: 0 })
     expect(e.alerts()).toEqual([])
   })
 
@@ -276,10 +277,10 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const pg = pgOver(orders.map((o) => scanRow(o)))
     const set = jest.spyOn(deps.settings, "set")
     // Every order is held (no exemption here), so each one is alerted once.
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: UNTRACKED_BATCH * UNTRACKED_PAGES, alerted: UNTRACKED_BATCH * UNTRACKED_PAGES, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: UNTRACKED_BATCH * UNTRACKED_PAGES, alerted: UNTRACKED_BATCH * UNTRACKED_PAGES, shipped: 0, error: 0 })
     expect(pg.raw).toHaveBeenCalledTimes(UNTRACKED_PAGES)
     expect(set).toHaveBeenCalledTimes(UNTRACKED_PAGES)
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 30, alerted: 30, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 30, alerted: 30, shipped: 0, error: 0 })
     expect(JSON.parse(settings.get(UNTRACKED_CURSOR_SETTING)!).id).toBe(orders[orders.length - 1].id)
     expect(new Set(e.alerts().map((a) => a.order_id)).size).toBe(orders.length)
   })
@@ -290,9 +291,9 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const { deps, settings } = fakeDeps(fakeAgeCheck().client)
     const pg = pgOver(orders.map((o) => scanRow(o)))
     e.graph.mockRejectedValueOnce(new Error("db down"))
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 1 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 1 })
     expect(settings.has(UNTRACKED_CURSOR_SETTING)).toBe(false)
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, shipped: 0, error: 0 })
     expect(e.alerts().map((a) => a.order_id)).toEqual(["o1"])
   })
 
@@ -302,9 +303,9 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const { deps } = fakeDeps(fakeAgeCheck().client)
     const pg = pgOver(orders.map((o) => scanRow(o)))
     jest.spyOn(deps.untrackedAlerts!, "record").mockRejectedValueOnce(new Error("db down"))
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 1 })
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
-    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 1 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, shipped: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 0 })
     expect(e.alerts().map((a) => a.order_id)).toEqual(["o1", "o1"])
   })
 
@@ -313,7 +314,7 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const e = fakeContainer(orders)
     const { deps } = fakeDeps(fakeAgeCheck().client)
     delete deps.untrackedAlerts
-    expect(await alertUntrackedOrders(e.container, deps, pgOver(orders.map((o) => scanRow(o))), NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, deps, pgOver(orders.map((o) => scanRow(o))), NOW)).toEqual({ scanned: 1, alerted: 1, shipped: 0, error: 0 })
   })
 
   it("does nothing while mode is off, so the cursor never passes orders the mode will hold once it is back on", async () => {
@@ -321,13 +322,13 @@ describe("alertUntrackedOrders (release sweep)", () => {
     const e = fakeContainer(orders)
     const off = fakeDeps(fakeAgeCheck().client, { options: { mode: "off" } })
     const pg = pgOver(orders.map((o) => scanRow(o)))
-    expect(await alertUntrackedOrders(e.container, off.deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, error: 0 })
+    expect(await alertUntrackedOrders(e.container, off.deps, pg, NOW)).toEqual({ scanned: 0, alerted: 0, shipped: 0, error: 0 })
     expect(pg.raw).not.toHaveBeenCalled()
     expect(off.settings.size).toBe(0)
     // Back on (the same settings table): the order placed while off is alerted.
     const on = fakeDeps(fakeAgeCheck().client)
     for (const [k, v] of off.settings) on.settings.set(k, v)
-    expect(await alertUntrackedOrders(e.container, on.deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, error: 0 })
+    expect(await alertUntrackedOrders(e.container, on.deps, pg, NOW)).toEqual({ scanned: 1, alerted: 1, shipped: 0, error: 0 })
   })
 
   it("the sweep counts the scan, and an error in it never stops the rest of the sweep", async () => {
@@ -337,5 +338,104 @@ describe("alertUntrackedOrders (release sweep)", () => {
     expect(await sweepHeldOrders(e.container, deps, pg, NOW)).toMatchObject({ error: 0, untracked_scanned: 1, untracked_alerted: 1, cart_checks_deleted: 0 })
     jest.spyOn(deps.settings, "get").mockRejectedValueOnce(new Error("db down"))
     expect(await sweepHeldOrders(e.container, deps, pg, NOW)).toMatchObject({ error: 1, cart_checks_deleted: 0 })
+  })
+})
+
+// An untracked order fulfilled and shipped while checks were off (the normal use of off): nothing is
+// left for the hold to stop. The sweep counts it without an alert, and its panel refuses Retry
+// clearance, which would email its shopper and report its shipment to AgeCheck as uncleared. A partly
+// shipped order, or one packed but not shipped, is still alerted and retried: its hold stops the rest.
+const SHIPPED_AT = "2026-11-25T11:30:00.000Z"
+const item = (quantity: number, fulfilled: number) => ({ quantity, detail: { fulfilled_quantity: fulfilled } })
+const fulfilment = (over: Record<string, unknown> = {}) => ({ shipped_at: SHIPPED_AT, delivered_at: null, canceled_at: null, ...over })
+const shippedInFull = { items: [item(1, 1), item(2, 2)], fulfillments: [fulfilment(), fulfilment()] }
+const partlyShipped = { items: [item(1, 1), item(2, 1)], fulfillments: [fulfilment()] }
+
+describe("an untracked order shipped in full while checks were off", () => {
+  it("isShippedInFull: every item fulfilled and every live fulfilment shipped or delivered", () => {
+    expect(isShippedInFull(shippedInFull)).toBe(true)
+    expect(isShippedInFull({ items: [item(1, 1)], fulfillments: [fulfilment({ shipped_at: null, delivered_at: SHIPPED_AT })] })).toBe(true)
+    // A canceled fulfilment does not count either way.
+    expect(isShippedInFull({ items: [item(1, 1)], fulfillments: [fulfilment(), fulfilment({ shipped_at: null, canceled_at: SHIPPED_AT })] })).toBe(true)
+    // BigNumber-like and string quantities, as Medusa may answer them.
+    expect(isShippedInFull({ items: [{ quantity: "2", detail: { fulfilled_quantity: { valueOf: () => 2 } } }], fulfillments: [fulfilment()] })).toBe(true)
+    expect(isShippedInFull(partlyShipped)).toBe(false)
+    expect(isShippedInFull({ items: [item(1, 1)], fulfillments: [fulfilment({ shipped_at: null })] })).toBe(false)
+    expect(isShippedInFull({ items: [item(1, 1)], fulfillments: [fulfilment({ canceled_at: SHIPPED_AT })] })).toBe(false)
+    expect(isShippedInFull({ items: [item(1, 0)], fulfillments: [] })).toBe(false)
+    expect(isShippedInFull({ items: [], fulfillments: [fulfilment()] })).toBe(false)
+    expect(isShippedInFull({ items: [{ quantity: 1 }], fulfillments: [fulfilment()] })).toBe(false)
+    expect(isShippedInFull({})).toBe(false)
+  })
+
+  it("the summary: shipped_untracked instead of untracked, and Retry clearance refused (already_shipped); a partly shipped order is untracked", () => {
+    const pre = { mode: "pre-payment" as const }
+    const req = { guarded: true as const, tracked: false, staffOrder: false }
+    expect(agecheckSummary({ status: "pending", metadata: {} }, req, pre, false, true)).toMatchObject({
+      guarded: true,
+      untracked: false,
+      shipped_untracked: true,
+      retry: { allowed: false, refusal: "already_shipped" },
+    })
+    expect(agecheckSummary({ status: "pending", metadata: {} }, req, pre, false, false)).toMatchObject({ untracked: true, shipped_untracked: false, retry: { allowed: true } })
+    // Only for an untracked order: a tracked one that shipped keeps its own refusal, a canceled one stays canceled.
+    expect(agecheckSummary({ metadata: { agecheck_status: "held", agecheck_reason: "replayed" } }, { ...req, tracked: true }, pre, false, true)).toMatchObject({
+      shipped_untracked: false,
+      retry: { allowed: true, refusal: null },
+    })
+    expect(agecheckSummary({ status: "canceled", metadata: {} }, req, pre, false, true)).toMatchObject({ shipped_untracked: false, retry: { refusal: "order_canceled" } })
+  })
+
+  it("GET /admin/orders/:id/agecheck says shipped_untracked for it and untracked for a partly shipped one", async () => {
+    const view = async (over: Record<string, unknown>) => {
+      const e = env([untracked(over)])
+      const res: any = { status: jest.fn(() => res), json: jest.fn((b: unknown) => ((res.body = b), res)) }
+      await adminOrderAgeCheck({ scope: e.container, params: { id: "order_01" } } as any, res)
+      return res.body.agecheck
+    }
+    expect(await view(shippedInFull)).toMatchObject({ untracked: false, shipped_untracked: true, retry: { allowed: false, refusal: "already_shipped" } })
+    expect(await view(partlyShipped)).toMatchObject({ untracked: true, shipped_untracked: false, retry: { allowed: true, refusal: null } })
+  })
+
+  it("POST /admin/orders/:id/agecheck/retry answers 409 already_shipped and asks AgeCheck nothing", async () => {
+    const e = env([untracked(shippedInFull)])
+    const res: any = { statusCode: 200 }
+    res.status = jest.fn((c: number) => ((res.statusCode = c), res))
+    res.json = jest.fn((b: unknown) => ((res.body = b), res))
+    await adminRetry({ scope: e.container, params: { id: "order_01" }, auth_context: { actor_id: "user_1" } } as any, res)
+    expect(res.statusCode).toBe(409)
+    expect(res.body).toMatchObject({ code: "already_shipped", message: expect.stringMatching(/nothing left to hold/), agecheck: { shipped_untracked: true } })
+    expect(e.ac.client.createVerification).not.toHaveBeenCalled()
+    expect(e.ac.links).toEqual([])
+    expect(e.writes).toEqual([])
+  })
+
+  it("the release sweep counts it without an alert or a record, and alerts a partly shipped or unshipped one", async () => {
+    const INSTALLED = new Date("2026-11-01T00:00:00Z")
+    const orders = [
+      untracked({ id: "o1", created_at: "2026-11-25T08:00:00.000Z", ...shippedInFull }),
+      untracked({ id: "o2", created_at: "2026-11-25T08:00:01.000Z", ...partlyShipped }),
+      untracked({ id: "o3", created_at: "2026-11-25T08:00:02.000Z", items: [item(1, 1)], fulfillments: [fulfilment({ shipped_at: null })] }),
+    ]
+    const e = fakeContainer(orders)
+    const { deps, settings } = fakeDeps(fakeAgeCheck().client, { installedAt: INSTALLED })
+    const pg = pgOver(orders.map((o) => scanRow(o)))
+    expect(await alertUntrackedOrders(e.container, deps, pg, NOW)).toEqual({ scanned: 3, alerted: 2, shipped: 1, error: 0 })
+    expect(e.alerts().map((a) => [a.reason, a.order_id, a.level])).toEqual([
+      ["untracked_order", "o2", "error"],
+      ["untracked_order", "o3", "error"],
+    ])
+    expect(settings.has(UNTRACKED_ALERTED_KEY("o1"))).toBe(false)
+    expect(e.writes).toEqual([])
+    // The sweep's log line carries the count.
+    const later = fakeContainer([untracked({ id: "o4", created_at: "2026-11-25T08:00:03.000Z", ...shippedInFull })])
+    const fresh = fakeDeps(fakeAgeCheck().client, { installedAt: INSTALLED })
+    expect(await sweepHeldOrders(later.container, fresh.deps, pgOver([scanRow({ id: "o4", created_at: "2026-11-25T08:00:03.000Z" })]), NOW)).toMatchObject({
+      error: 0,
+      untracked_scanned: 1,
+      untracked_alerted: 0,
+      untracked_shipped: 1,
+    })
+    expect(later.alerts()).toEqual([])
   })
 })

@@ -375,7 +375,15 @@ order module, an import).
 - the order panel shows "Untracked order: placed while checks were off or before they started;
   press Retry clearance" (summary field `untracked`).
 
-For each such order, staff either:
+**Orders shipped while off are left alone.** Shipping orders while checks are off is what off is
+for. An order with no AgeCheck state whose every item was fulfilled and shipped already has
+nothing left to hold, so the sweep does not alert it (it counts it as `untracked_shipped` in its
+log line). Its panel says "Shipped without age verification" (summary field `shipped_untracked`)
+and refuses **Retry clearance** (`409 already_shipped`): a check now would email the shopper of a
+shipped order and report the shipment to AgeCheck as uncleared. A partly shipped order is alerted
+and held like the others: its hold still stops the rest.
+
+For each held order, staff either:
 
 - press **Retry clearance**. The plugin binds an order-bound verification to the order and asks
   AgeCheck to email the shopper a link. The order is then on the AgeCheck track like an
@@ -391,6 +399,8 @@ To turn checks off and back on:
    workers, and restart them.
 2. To turn checks back on, set the mode on every process again and restart them. Then watch for
    `untracked_order` alerts, and press **Retry clearance** on each order they name (or cancel it).
+   Do not retry an order that was already fulfilled and shipped while checks were off: the sweep
+   does not name it, and its panel refuses Retry clearance.
 
 ## Admin
 
@@ -402,7 +412,8 @@ To turn checks off and back on:
   plugin asks again on its own while it re-checks the order. For staff orders the merchant set to
   `exempt`, the panel shows a warning. A guarded order with no AgeCheck state (one placed while the
   mode was `"off"`, say) shows "Untracked order: placed while checks were off or before they
-  started; press Retry clearance".
+  started; press Retry clearance", or "Shipped without age verification" (and no Retry) when every
+  item shipped already.
 - **Settings → AgeCheck** is a read-only status page (see above).
 - Routes: `GET /admin/orders/:id/agecheck`, `POST /admin/orders/:id/agecheck/retry`,
   `POST /admin/orders/:id/agecheck/send-link`, `GET /admin/agecheck/status`.

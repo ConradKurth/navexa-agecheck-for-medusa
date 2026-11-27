@@ -1,7 +1,17 @@
 import { defineWidgetConfig } from "@medusajs/admin-sdk"
 import { Alert, Button, Container, Heading, StatusBadge, Text } from "@medusajs/ui"
 import { useEffect, useState, type ReactNode } from "react"
-import { LINK, LINK_ASKS_AGAIN, REASON, STAFF_ORDER_WARNING, STATUS, UNTRACKED_ORDER, UNTRACKED_ORDER_DETAIL } from "../lib/copy"
+import {
+  LINK,
+  LINK_ASKS_AGAIN,
+  REASON,
+  SHIPPED_UNTRACKED_ORDER,
+  SHIPPED_UNTRACKED_ORDER_DETAIL,
+  STAFF_ORDER_WARNING,
+  STATUS,
+  UNTRACKED_ORDER,
+  UNTRACKED_ORDER_DETAIL,
+} from "../lib/copy"
 import { errorBody, sdk } from "../lib/sdk"
 
 type AgeCheckSummary = {
@@ -22,6 +32,8 @@ type AgeCheckSummary = {
   retry: { allowed: boolean; refusal: string | null }
   /** 0.1.1: a guarded order with no AgeCheck state (absent from a 0.1.0 server). */
   untracked?: boolean
+  /** 0.1.1: an untracked order that shipped in full before anything checked it (Retry is refused). */
+  shipped_untracked?: boolean
 }
 
 type Answer = { agecheck: AgeCheckSummary | null; unverified_staff_order?: boolean; test_mode?: boolean | null }
@@ -39,7 +51,8 @@ const Line = ({ label, children }: { label: string; children: ReactNode }) => (
 // the emailed link with Resend, Retry clearance for an order parked for review (only AgeCheck's answer
 // can clear it), and what happened to a denied order. Exempt orders show nothing; a staff order the
 // merchant exempted shows a warning, never a block; a guarded order AgeCheck never checked (placed
-// while checks were off, say) is held like any other and asks for Retry clearance.
+// while checks were off, say) is held like any other and asks for Retry clearance, unless it shipped
+// in full already (then it says so, and offers no Retry).
 const OrderAgeCheckWidget = ({ data }: { data: { id?: string; order?: { id: string } } }) => {
   const orderId = data?.id ?? data?.order?.id ?? ""
   const [answer, setAnswer] = useState<Answer | null>(null)
@@ -102,7 +115,7 @@ const OrderAgeCheckWidget = ({ data }: { data: { id?: string; order?: { id: stri
   }
   if (!summary || !summary.guarded) return null
 
-  const badge = STATUS[summary.status ?? ""]
+  const badge = summary.shipped_untracked ? ({ label: "Not verified", color: "orange" } as const) : STATUS[summary.status ?? ""]
   return (
     <Container className="p-6">
       <div className="mb-3 flex items-center justify-between gap-2">
@@ -113,6 +126,11 @@ const OrderAgeCheckWidget = ({ data }: { data: { id?: string; order?: { id: stri
       {summary.untracked && (
         <Alert variant="warning" className="mb-3">
           <span className="font-medium">{UNTRACKED_ORDER}</span> {UNTRACKED_ORDER_DETAIL}
+        </Alert>
+      )}
+      {summary.shipped_untracked && (
+        <Alert variant="warning" className="mb-3">
+          <span className="font-medium">{SHIPPED_UNTRACKED_ORDER}</span> {SHIPPED_UNTRACKED_ORDER_DETAIL}
         </Alert>
       )}
 

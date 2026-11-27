@@ -53,6 +53,12 @@ export const UNTRACKED_ORDER = "Untracked order: placed while checks were off or
 export const UNTRACKED_ORDER_DETAIL =
   "AgeCheck has never checked this order, and nothing checks it on its own: it stays held. Retry clearance starts the check now; if the shopper still has to verify, the plugin asks AgeCheck to email them a link. An override is made in the Navexa AgeCheck dashboard."
 
+/** An untracked order that shipped in full before anything checked it (summary.shipped_untracked). */
+export const SHIPPED_UNTRACKED_ORDER = "Shipped without age verification: every item shipped before AgeCheck checked this order (while checks were off)."
+
+export const SHIPPED_UNTRACKED_ORDER_DETAIL =
+  "Nothing is left to hold, so Retry clearance is off: a check now would email the shopper of a shipped order and report the shipment to AgeCheck as uncleared. Confirm the buyer's age yourself if you need to."
+
 export const STAFF_ORDER_WARNING =
   "Not age-verified: staff-created order, and the plugin is set to exempt staff orders (staffOrders: \"exempt\"). Confirm the buyer's age before fulfilling."
 

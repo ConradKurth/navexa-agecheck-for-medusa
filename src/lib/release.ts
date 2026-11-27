@@ -502,7 +502,8 @@ export async function releaseIfCleared(container: Container, orderId: string, tr
   return runForOrder(container, orderId, trigger, opts, (run) => processLocked(run))
 }
 
-export type AgeCheckRetryRefusal = "not_guarded" | "order_canceled" | "cleared" | "not_retryable"
+/** already_shipped: an untracked order that shipped in full before anything checked it (lib/summary.ts). */
+export type AgeCheckRetryRefusal = "not_guarded" | "order_canceled" | "cleared" | "not_retryable" | "already_shipped"
 
 /**
  * Why an admin may not retry this order's clearance: only one held for review retries (or one the

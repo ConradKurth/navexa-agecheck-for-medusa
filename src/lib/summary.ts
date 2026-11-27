@@ -34,9 +34,17 @@ export type AgeCheckSummary = {
    * 0.1.1. A guarded order with no AgeCheck state (no agecheck_status, no verification): placed while
    * the mode was "off", or before the plugin's run reached it (created around the order.placed run).
    * Nothing re-checks it, so it stays held until staff press Retry clearance or make an override in
-   * the AgeCheck dashboard; the release sweep alerts once (untracked_order). Never exempt.
+   * the AgeCheck dashboard; the release sweep alerts once (untracked_order). Never exempt. False for
+   * an order that shipped in full (shipped_untracked); a partly shipped one is untracked.
    */
   untracked: boolean
+  /**
+   * 0.1.1. A guarded order with no AgeCheck state that shipped in full before anything checked it
+   * (fulfilled and shipped while checks were off): nothing is left for the hold to stop. Retry
+   * clearance is refused (already_shipped), since a check now would email the shopper of a shipped
+   * order and report the shipment to AgeCheck as uncleared, and the release sweep does not alert it.
+   */
+  shipped_untracked: boolean
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null)
@@ -45,12 +53,16 @@ export function agecheckSummary(
   order: { status?: string | null; metadata?: Record<string, unknown> | null },
   requirement: Requirement,
   options: Pick<ResolvedOptions, "mode">,
-  canResend: boolean
+  canResend: boolean,
+  /** Whether the order shipped in full (lib/load.ts shippedInFull); read for an untracked order only. */
+  shippedInFull = false
 ): AgeCheckSummary | null {
   const m = order.metadata ?? {}
   const touched = Object.keys(m).some((k) => k.startsWith("agecheck_"))
   if (!requirement.guarded && !touched) return null
-  const refusal = requirement.guarded ? retryStateRefusal(order) : "not_guarded"
+  const untracked = requirement.guarded && !requirement.tracked && order.status !== "canceled"
+  const shippedUntracked = untracked && shippedInFull
+  const refusal = !requirement.guarded ? "not_guarded" : shippedUntracked ? "already_shipped" : retryStateRefusal(order)
   const status = str(m[KEYS.status])
   const linkState = str(m[KEYS.linkState])
   const asksAgain = canResend && linkState !== null && NOT_SENDING_STATES.has(linkState) && !str(m[KEYS.sweepExpiredAt])
@@ -78,7 +90,8 @@ export function agecheckSummary(
       asks_again: asksAgain,
     },
     retry: { allowed: refusal === null, refusal },
-    untracked: requirement.guarded && !requirement.tracked && order.status !== "canceled",
+    untracked: untracked && !shippedUntracked,
+    shipped_untracked: shippedUntracked,
   }
 }
 

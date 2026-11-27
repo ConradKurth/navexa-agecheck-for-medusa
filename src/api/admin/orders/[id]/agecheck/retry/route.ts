@@ -15,6 +15,8 @@ const REFUSED: Record<AgeCheckRetryRefusal, string> = {
   cleared: "AgeCheck has already cleared this order.",
   not_retryable:
     "Only an order held for review, or denied as clearance_rejected, ship_to_mismatch, verification_not_found or test_mode_clearance, can be retried.",
+  already_shipped:
+    "Every item of this order shipped before AgeCheck checked it (while checks were off), so there is nothing left to hold. A check now would email the shopper and report the shipment to AgeCheck as uncleared.",
 }
 
 /** retryClearance's outcomes that mean it did not ask AgeCheck, and the refusal to fall back on. */
