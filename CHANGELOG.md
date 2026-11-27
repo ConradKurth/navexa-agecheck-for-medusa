@@ -3,40 +3,33 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
-## 0.1.1 (2026-11-26)
+## 0.1.1 (2026-11-27)
 
 ### Fixed
 
-- An order placed while `mode` was `"off"` carries no `agecheck_*` key. When the mode came back on,
-  0.1.0 held it: the fulfilment block answered `409 agecheck_held`, the release sweep never picked it
-  up, and no one was told. Now the process that places the order marks it, but only when that
-  process itself runs with mode `"off"`: the validate hook marks the cart it admits, and
-  `POST /admin/draft-orders/:id/convert-to-order` marks the converted order once it has answered
-  2xx. The mark records the mode, the process's boot id and the time, in the plugin's settings table
-  (no migration), where no route, metadata or import can write it. A process in another mode never
-  writes a mark. Before it decides, its checkout records that it saw the cart (`on_seen:cart:<id>`,
-  on refusal and admission alike), and no mark on such a cart exempts an order: during a rolling
-  restart a process with checks on and an off process can both complete one cart (Medusa's default
-  lock is per process), and a pre-payment server can refuse a cart that an off worker then completes
-  from the payment webhook. A checkout mark counts only for an order created after it, within 10
-  minutes. An untracked order with a valid mark is exempt (reason `placed_while_off`); the order
-  panel warns that it was never age-verified. The `order.placed` subscriber writes no mark: the
-  worker that runs it is not always the process that placed the order. Each later check of the
-  cart rewrites its `on_seen` row; the release sweep deletes the row 30 days after the last one, and
-  deletes the cart's mark first, so a mark the row voided never counts again.
-- An order without a valid mark stays held, as before (a crash, a host without the validate hook, a
-  cart a process with checks on had seen, a draft converted outside the plugin's route, an order
-  created around every workflow). It is no longer stranded silently: the release sweep emits one
-  `agecheck.alert` with reason `untracked_order` per such order, and the order panel shows
-  "Untracked order: placed while checks may have been off; press Retry clearance" (summary field
-  `untracked`). The sweep walks orders in the order they last changed, so it also reaches a draft
-  converted long after it was created, and records each order it alerted
-  (`untracked_alerted:<order id>`) so none is alerted twice.
-- Retry clearance on such an order no longer raises a misleading `validate_not_wired` alert.
+- An order placed while `mode` was `"off"` carries no `agecheck_*` key, and 0.1.0 held it without
+  telling anyone once the mode was back on: the fulfilment block answered `409 agecheck_held`, the
+  release sweep never picked it up, and nothing re-checked it. Such an order is still held, by
+  design: the plugin never exempts an order because of the mode it was placed in, and records
+  nothing about the mode. What changed is that it is no longer stranded silently:
+  - the release sweep emits one `agecheck.alert` with reason `untracked_order` per guarded order
+    that carries no AgeCheck state (placed while off, a draft converted then, or an order created
+    around every workflow), once the order has not changed for 15 minutes. It walks orders in the
+    order they last changed, keeping its place in the plugin's settings table (no migration), skips
+    exempt sales channels in its query, and does nothing while the mode is `"off"`. It records each
+    order it alerted (`untracked_alerted:<order id>`), so each is alerted once, also a draft
+    converted long after it was created.
+  - the order panel shows "Untracked order: placed while checks were off or before they started;
+    press Retry clearance" (summary field `untracked`).
+  - **Retry clearance** on such an order binds an order-bound verification and asks AgeCheck to
+    email the shopper a link; it no longer raises a misleading `validate_not_wired` alert. Staff can
+    also use an override in the AgeCheck dashboard.
 
 ### Added
 
-- `GET /admin/orders/:id/agecheck` answers `placed_while_off`, and its summary carries `untracked`.
+- The order summary (`GET /admin/orders/:id/agecheck`) carries `untracked`. Every field 0.1.0 had
+  is unchanged.
+- `agecheck.alert` reason `untracked_order`.
 - README: [Turning checks off and back on](README.md#turning-checks-off-and-back-on).
 
 ## 0.1.0 (2026-11-26)

@@ -134,7 +134,7 @@ one `agecheck.alert` with reason `validate_not_wired`.
 | `fulfillmentApiKey` | required | AgeCheck API key with `agecheck:verify` and `agecheck:clearance`. Used for the checkout re-read, binding, links, clearance and shipments. It must be a different key from `startApiKey`: shopper traffic then never uses up the release budget. |
 | `returnUrl` | required | Absolute https URL of the storefront checkout (http only for localhost). Its origin must be one of the store's AgeCheck allowed origins. |
 | `webhookSecret` | none | Secret of the AgeCheck webhook endpoint. Without it, the webhook route answers 503 and only the 15-minute sweep releases orders: slower, never unsafe. |
-| `mode` | `"pre-payment"` | `"pre-payment"`: the cart cannot complete until the shopper passed. `"after-payment"`: orders are accepted and held, and the shopper gets an emailed link. `"off"`: new carts are not checked, but orders already held keep being processed. See [Turning checks off and back on](#turning-checks-off-and-back-on). |
+| `mode` | `"pre-payment"` | `"pre-payment"`: the cart cannot complete until the shopper passed. `"after-payment"`: orders are accepted and held, and the shopper gets an emailed link. `"off"`: new carts are not checked, but orders already held keep being processed. Orders placed while off are held once checks are back on: see [Turning checks off and back on](#turning-checks-off-and-back-on). |
 | `orderReturnUrl` | `returnUrl`'s origin + `/` | Where the hosted page sends the shopper after an emailed-link check. `{order_id}` is replaced with the order id. |
 | `apiUrl` | `https://verify.navexa.co` | The AgeCheck engine. |
 | `exemptSalesChannelIds` | `[]` | Sales channels whose carts and orders are never checked (wholesale, B2B). While any are set, a shopper cannot move a cart to another channel. |
@@ -310,9 +310,11 @@ keep working. Other keys: `agecheck_verification_id`, `agecheck_reason`, `ageche
 
 Which orders are guarded: every order the store takes, except exempt sales channels, cartless
 orders that match `exemptMetadata`, all-pickup orders (`exemptPickup`), cartless orders with
-`staffOrders: "exempt"`, orders older than the plugin's install, and orders placed while the mode
-was `"off"` (see the next section). An order that carries an `agecheck_*` key stays guarded
-whatever the settings say later: changing settings never releases a held order.
+`staffOrders: "exempt"`, and orders older than the plugin's install. While `mode` is `"off"`, no
+order is held; the mode an order was placed in is never recorded, so an order placed while off is
+guarded like any other once checks are back on (see the next section). An order that carries an
+`agecheck_*` key stays guarded whatever the settings say later: changing settings never releases a
+held order.
 
 **The fulfilment block.** These admin routes answer `409` while an order is held:
 
@@ -352,68 +354,43 @@ dashboard (members only, recorded in the audit log); then press **Retry clearanc
 ## Turning checks off and back on
 
 With `mode: "off"` the plugin checks no new cart and processes no new order, so an order placed
-then carries no `agecheck_*` key. Orders that were already held keep being processed. (Before
-0.1.1, such an order was held as soon as the mode was back on, and nothing ever checked it: the
-fulfilment block answered `409 agecheck_held` and no one was told.)
+then carries no `agecheck_*` key. Orders that were already held keep being processed.
 
-**How an order placed while off is recognized.** The process that places the order writes a mark
-for it, but only if that process itself runs with mode `"off"` at that moment:
+**Orders placed while off are held when checks come back.** The plugin never exempts an order
+because of the mode it was placed in, by design: it records nothing about the mode, and an order
+with no `agecheck_*` key is guarded by the same rules as any other (exempt sales channels, pickup,
+`staffOrders: "exempt"` and the rest still apply). Once the mode is back on, such an order is held:
+the fulfilment block answers `409 agecheck_held` until AgeCheck clears it. The same goes for a
+draft converted while off, and for an order created around every workflow (a script calling the
+order module, an import).
 
-- a checkout: the validate hook (`agecheckValidateCompleteCart`) marks the cart it admits. It runs
-  in the process that completes the cart on every path: the storefront route, a payment webhook,
-  a `medusa exec` script. The mark counts only for the order that completion creates: an order
-  created from that cart after the mark, within 10 minutes of it.
-- a draft order: `POST /admin/draft-orders/:id/convert-to-order` marks the order once it has
-  answered 2xx.
+**None of them is stranded silently.** 0.1.0 held them without telling anyone. Since 0.1.1:
 
-The mark records the mode, the process's boot id and the time. It lives in the plugin's own table
-(`navexa_agecheck_setting`, keys `placed_while_off:...`), which no route, no cart or order metadata
-and no import can write. A process running in another mode never writes a mark. At checkout, before
-it decides, it records that it saw the cart (key `on_seen:cart:<id>`, written whether it refuses or
-admits the cart, and only by a process whose mode is not `"off"`). From then on no mark on that
-cart exempts an order: the plugin cannot tell which process placed it. Each later check of the cart
-rewrites the row. The release sweep deletes it 30 days after the cart was last checked, and deletes
-the cart's mark first, so that mark never counts again and the order stays held. The
-`order.placed` subscriber writes no mark: the worker that runs it is not always the process that
-placed the order.
+- the 15-minute release sweep emits one `agecheck.alert` with reason `untracked_order` per guarded
+  order that carries no AgeCheck state, once the order has not changed for 15 minutes. The sweep
+  walks orders in the order they last changed, so it also reaches an order that becomes one long
+  after it was created (a draft keeps its creation time when it is converted). It records each
+  order it alerted (`untracked_alerted:<order id>` in the plugin's settings table), so an order is
+  alerted once. While the mode is `"off"` it alerts nothing.
+- the order panel shows "Untracked order: placed while checks were off or before they started;
+  press Retry clearance" (summary field `untracked`).
 
-When the mode is back on, an order with no `agecheck_*` key and a valid mark is exempt (reason
-`placed_while_off`). It ships without AgeCheck, and the order panel warns that it was never
-age-verified. An order with an `agecheck_*` key stays guarded, mark or not.
+For each such order, staff either:
 
-**An order without a valid mark stays held, as in 0.1.0.** This happens when the process crashed
-before writing the mark, the validate hook is not wired, a process with checks on had seen the cart
-(see "During the restart" below), a draft was converted without the plugin's route (host code
-calling `convertDraftOrderWorkflow`), or the order was created around every workflow (a script
-calling the order module, an import). Such an order is never stranded silently:
+- press **Retry clearance**. The plugin binds an order-bound verification to the order and asks
+  AgeCheck to email the shopper a link. The order is then on the AgeCheck track like an
+  after-payment order: it ships once the shopper passes and AgeCheck answers CLEARED.
+- or make an override in the Navexa AgeCheck dashboard (members only, recorded in the audit log),
+  then press **Retry clearance**.
 
-- the order panel shows "Untracked order: placed while checks may have been off; press Retry
-  clearance". **Retry clearance** starts the check: the plugin binds a verification to the order
-  and, if the shopper still has to verify, asks AgeCheck to email them a link.
-- the 15-minute release sweep emits one `agecheck.alert` with reason `untracked_order` per such
-  order, once it has not changed for 15 minutes. The sweep walks orders in the order they last
-  changed, so it also reaches an order that becomes untracked long after it was created: a draft
-  keeps its creation time when it is converted. It records each order it alerted
-  (`untracked_alerted:<order id>`), so an order that changes again is not alerted twice.
+Or they cancel the order.
 
-To turn checks off and back on safely:
+To turn checks off and back on:
 
 1. Set `mode: "off"` (for example `AGECHECK_MODE=off`) on every Medusa process, servers and
    workers, and restart them.
 2. To turn checks back on, set the mode on every process again and restart them. Then watch for
-   `untracked_order` alerts, and press **Retry clearance** on each order they name, or cancel it.
-
-**During the restart, processes run different modes.** Servers and workers never restart at the same
-instant, and a payment webhook completes the cart in the worker, not in the server that answered the
-storefront. Medusa's default locking provider is in memory, so it does not stop two processes from
-completing the same cart at once; only a shared provider (Redis or Postgres locking) does. Checks
-fail closed here: an order from a cart a process with checks on has seen is held even when an off
-process marked the cart, for example a cart a pre-payment server refused and an off worker then
-completed from the payment webhook. Such an order is alerted like any other untracked order.
-
-A process that runs with mode `"off"` by mistake (a canary, a one-off script, a worker that kept
-its old setting) marks only the orders it places itself. It never exempts an order that another
-process placed, nor one from a cart a process with checks on has seen.
+   `untracked_order` alerts, and press **Retry clearance** on each order they name (or cancel it).
 
 ## Admin
 
@@ -423,9 +400,9 @@ process placed, nor one from a cart a process with checks on has seen.
   email** appears for an after-payment check; it sends a new link, and the old one stops working.
   While AgeCheck is not sending verification emails for the store, the button is hidden: the
   plugin asks again on its own while it re-checks the order. For staff orders the merchant set to
-  `exempt`, and for orders placed while the mode was `"off"`, the panel shows a warning. A guarded
-  order with no AgeCheck state shows "Untracked order: placed while checks may have been off; press
-  Retry clearance".
+  `exempt`, the panel shows a warning. A guarded order with no AgeCheck state (one placed while the
+  mode was `"off"`, say) shows "Untracked order: placed while checks were off or before they
+  started; press Retry clearance".
 - **Settings → AgeCheck** is a read-only status page (see above).
 - Routes: `GET /admin/orders/:id/agecheck`, `POST /admin/orders/:id/agecheck/retry`,
   `POST /admin/orders/:id/agecheck/send-link`, `GET /admin/agecheck/status`.
@@ -480,9 +457,8 @@ plugin's two tables can be dropped after removal.
   After an order is placed it sends the billing name, email and address for an emailed check. For a
   signed-in customer it sends the Medusa customer id as `customer_ref`; AgeCheck stores only a keyed
   hash of it. It never sends a date of birth.
-- The plugin's own tables store ids, statuses and a SHA-256 hash of the cart id with the ship-to,
-  never the address itself. A mark for an order placed while the mode was `"off"` holds the cart or
-  order id, a random process id and a time. The hash is not keyed: anyone who can read the table and guesses an
+- The plugin's own tables store ids, statuses, times and a SHA-256 hash of the cart id with the
+  ship-to, never the address itself. The hash is not keyed: anyone who can read the table and guesses an
   address can test it. Order metadata holds ids, statuses and timestamps.
 - Requests from shoppers to access or delete their AgeCheck data are handled by Navexa AgeCheck:
   forward them to support@navexa.co.
