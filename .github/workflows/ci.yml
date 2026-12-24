@@ -1,6 +1,6 @@
 # CI for the public plugin repo (GitHub-hosted runners: the repo is public, so no self-hosted ARC).
 # Typecheck, unit, plugin build, pack check, and the fixture-app integration suite against Postgres,
-# on Medusa 2.22.2 (pinned) and on the current `latest`.
+# on Medusa 2.24.3 (pinned) and on the current `latest`.
 name: CI
 
 on:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        medusa: ["2.22.2", "latest"]
+        medusa: ["2.24.3", "latest"]
     services:
       postgres:
         image: postgres:16
@@ -45,7 +45,7 @@ jobs:
       # With the dashboard's own React and @medusajs/ui: 2.23 moved the admin to React 19, and
       # @medusajs/medusa's react-dom peer makes the install fail (ERESOLVE) against the pinned 18.
       - name: Medusa ${{ matrix.medusa }}
-        if: matrix.medusa != '2.22.2'
+        if: matrix.medusa != '2.24.3'
         run: |
           REACT=$(npm view @medusajs/dashboard@${{ matrix.medusa }} dependencies.react)
           UI=$(npm view @medusajs/dashboard@${{ matrix.medusa }} 'dependencies[@medusajs/ui]')
