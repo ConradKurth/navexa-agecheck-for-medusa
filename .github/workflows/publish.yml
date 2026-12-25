@@ -1,0 +1,139 @@
+name: Publish to npm
+
+# Publishes the plugin to the public npm registry as @navexa/agecheck-medusa, so a store installs it
+# with no token or .npmrc. Run by hand, from main only, after bumping "version" in package.json
+# (and CHANGELOG.md). A version npm already has fails the run.
+#
+# Two jobs. `build` checks, tests, builds and packs the tarball. `npm` publishes that same tarball.
+# Only `npm` runs in the `npm-publish` environment, which lets only main deploy to it, and only
+# `npm` can mint an OIDC token.
+#
+# npm auth: trusted publishing (OIDC), no npm token. @navexa/agecheck-medusa on npmjs.com must trust
+# exactly this repo (ConradKurth/navexa-agecheck-for-medusa), this workflow file (publish.yml) and
+# the `npm-publish` environment; renaming any of them breaks publishing until the trusted publisher
+# on npmjs.com is updated to match. npm sets up a trusted publisher only for a package that already
+# exists, so the first version (0.1.3) is published by hand from an npm login with publish rights on
+# the @navexa scope. npm supports trusted publishing only on GitHub-hosted runners and needs npm
+# 11.5.1 or later.
+#
+# No npm provenance: npm generates none for a private source repository, and this one is private.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Check, test, build and pack
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DB_HOST: localhost
+      DB_PORT: "5432"
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # `npm view` exits non-zero for a version (or package) that is not on npm yet.
+      - name: Version not on npm yet
+        run: |
+          set -euo pipefail
+          NAME="$(node -p "require('./package.json').name")"
+          VERSION="$(node -p "require('./package.json').version")"
+          if npm view "${NAME}@${VERSION}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+            echo "::error title=Version already published::${NAME}@${VERSION} is already on npm. Bump package.json to release it."
+            exit 1
+          fi
+          echo "Will publish ${NAME}@${VERSION}"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:unit
+      - run: npm run test:mock
+      - run: node --test scripts/check-pack.test.mjs
+      - run: npm run build
+
+      # The tarball checked here is the one the npm job publishes. --ignore-scripts: the build
+      # already ran.
+      - name: Pack and check package contents
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/npm-package"
+          npm pack --json --ignore-scripts --pack-destination "${RUNNER_TEMP}/npm-package" > "${RUNNER_TEMP}/pack.json"
+          node scripts/check-pack.mjs "${RUNNER_TEMP}/pack.json" "${RUNNER_TEMP}"/npm-package/navexa-agecheck-medusa-*.tgz
+
+      - run: npm run test:integration
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  npm:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish
+    permissions:
+      contents: read
+      # Lets npm exchange a GitHub OIDC token for a one-time publish token.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+
+      # No registry-url: it would write an .npmrc with a placeholder token, and npm needs none here.
+      # The tarball's package.json already points at registry.npmjs.org.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: npm 11.5.1 or later
+        run: |
+          set -euo pipefail
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"; then
+            npm install -g npm@11
+          fi
+          echo "npm $(npm --version)"
+
+      # Fails if the trusted publisher on npmjs.com does not match this repo, workflow file and
+      # environment.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TARBALLS=("${RUNNER_TEMP}"/npm-package/*.tgz)
+          if [ "${#TARBALLS[@]}" -ne 1 ]; then
+            echo "::error::Expected one package tarball, found ${#TARBALLS[@]}."
+            exit 1
+          fi
+          npm publish "${TARBALLS[0]}"
