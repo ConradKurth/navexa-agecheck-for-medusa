@@ -3,7 +3,7 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
-## 0.1.2 (unreleased)
+## 0.1.2 (2026-12-24)
 
 ### Changed
 
