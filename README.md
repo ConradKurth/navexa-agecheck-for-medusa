@@ -12,8 +12,8 @@
 The server decides. An order ships only when AgeCheck's `GetClearance` answers CLEARED in live mode.
 The modal and the emailed link only guide the shopper.
 
-Status: 0.1.2, not on npm yet. Install it from the GitHub release tarball until the package is
-published. Requires Medusa `^2.23.0` (tested on 2.24.3; a store on 2.22 stays on 0.1.1) and Node 20 or newer.
+Published on the public npm registry as `@navexa/agecheck-medusa`. MIT licensed (see
+[LICENSE](LICENSE)). Requires Medusa `^2.23.0` (tested on 2.24.3; a store on 2.22 stays on 0.1.1) and Node 20 or newer.
 
 ## Contents
 
@@ -57,8 +57,7 @@ shipment.created ──▶ ReportShipment
 ## Install
 
 ```bash
-npm install https://github.com/ConradKurth/navexa-agecheck-for-medusa/releases/download/v0.1.2/navexa-agecheck-medusa-0.1.2.tgz
-# once published: npm install @navexa/agecheck-medusa
+npm install --save-exact @navexa/agecheck-medusa
 ```
 
 `medusa-config.ts`:
