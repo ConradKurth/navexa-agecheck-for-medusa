@@ -3,6 +3,17 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
+## 0.1.2 (2026-12-24)
+
+### Changed
+
+- Built with Medusa 2.24.3 (`medusa plugin:build`). Medusa 2.23 moved the admin to React 19 and
+  Vite 8 and asks plugin authors to rebuild every plugin with admin pages; the order panel and
+  Settings → AgeCheck bundle now comes from that build. No source change.
+- Peer range is now `^2.23.0` for `@medusajs/admin-sdk`, `cli`, `framework` and `medusa`: a store on
+  2.22 keeps 0.1.1.
+- Development dependencies: Medusa 2.24.3, `@medusajs/ui` 4.3.6, React 19.3, Vite 8.
+
 ## 0.1.1 (2026-11-27)
 
 ### Fixed
