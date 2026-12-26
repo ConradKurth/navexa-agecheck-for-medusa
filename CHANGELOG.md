@@ -3,6 +3,14 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
+## 0.1.4 (2026-12-26)
+
+### Changed
+
+- The source repository is public and linked from the npm package page
+  (`github.com/ConradKurth/navexa-agecheck-for-medusa`). Published with npm provenance. No code
+  change from 0.1.3.
+
 ## 0.1.3 (2026-12-25)
 
 ### Changed

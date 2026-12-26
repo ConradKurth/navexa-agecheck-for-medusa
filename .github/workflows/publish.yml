@@ -16,7 +16,9 @@ name: Publish to npm
 # the @navexa scope. npm supports trusted publishing only on GitHub-hosted runners and needs npm
 # 11.5.1 or later.
 #
-# No npm provenance: npm generates none for a private source repository, and this one is private.
+# npm provenance: on. The source repository is public (since 2026-12-26), so `npm publish --provenance`
+# signs an attestation linking the package to this repo, workflow run and commit. It needs the
+# `id-token: write` permission the `npm` job has.
 
 on:
   workflow_dispatch: {}
@@ -136,4 +138,4 @@ jobs:
             echo "::error::Expected one package tarball, found ${#TARBALLS[@]}."
             exit 1
           fi
-          npm publish "${TARBALLS[0]}"
+          npm publish "${TARBALLS[0]}" --provenance --access public
