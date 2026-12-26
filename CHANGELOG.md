@@ -3,6 +3,13 @@
 All notable changes to `@navexa/agecheck-medusa`. The version line is the plugin's own semver
 (`1.0.0` once a store has run live checkout on it).
 
+## 0.1.5 (2026-12-26)
+
+### Changed
+
+- `homepage` is the AgeCheck product site (`https://agecheck.navexa.co`) again, and `bugs` lists the
+  support email (`support@navexa.co`) next to the issue tracker. No code change from 0.1.4.
+
 ## 0.1.4 (2026-12-26)
 
 ### Changed
