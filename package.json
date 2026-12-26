@@ -1,12 +1,16 @@
 {
   "name": "@navexa/agecheck-medusa",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Navexa AgeCheck for Medusa v2: age verification before payment, held orders until AgeCheck clears them, and a fulfilment block for uncleared orders.",
   "license": "MIT",
   "author": "Navexa (https://navexa.co)",
-  "homepage": "https://agecheck.navexa.co",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ConradKurth/navexa-agecheck-for-medusa.git"
+  },
+  "homepage": "https://github.com/ConradKurth/navexa-agecheck-for-medusa#readme",
   "bugs": {
-    "email": "support@navexa.co"
+    "url": "https://github.com/ConradKurth/navexa-agecheck-for-medusa/issues"
   },
   "keywords": [
     "medusa",
